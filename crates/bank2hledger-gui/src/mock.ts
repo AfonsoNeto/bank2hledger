@@ -44,7 +44,6 @@ const inbox: AccountInbox[] = [
   {
     account: "monzo-personal",
     profile: "monzo_csv",
-    needs_pdftotext: false,
     files: [
       { file_name: "monzo-personal.csv", path: "…\\in\\monzo-personal.csv", size_bytes: 24_876 },
       { file_name: "monzo-personal-2026-09-28.csv", path: "…\\in\\monzo-personal-2026-09-28.csv", size_bytes: 3_104 },
@@ -53,7 +52,6 @@ const inbox: AccountInbox[] = [
   {
     account: "revolut-personal",
     profile: "revolut_xls",
-    needs_pdftotext: false,
     files: [
       { file_name: "revolut-personal-2026-09.xls", path: "…\\in\\revolut-personal-2026-09.xls", size_bytes: 18_212 },
     ],
@@ -61,7 +59,6 @@ const inbox: AccountInbox[] = [
   {
     account: "wise-personal",
     profile: "wise_csv",
-    needs_pdftotext: false,
     files: [],
   },
 ];

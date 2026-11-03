@@ -56,9 +56,6 @@ pub struct AccountInbox {
     pub account: String,
     pub profile: String,
     pub files: Vec<InboxFile>,
-    /// The aqua_pdf profile shells out to `pdftotext` (poppler), which is
-    /// not bundled with the GUI — surfaced so the UI can warn up front.
-    pub needs_pdftotext: bool,
 }
 
 #[derive(Serialize)]
@@ -313,7 +310,6 @@ pub fn inbox_files(state: tauri::State<AppState>) -> Result<Vec<AccountInbox>, S
                 account: a.name.clone(),
                 profile: a.profile.clone(),
                 files,
-                needs_pdftotext: a.profile == "aqua_pdf",
             }
         })
         .collect())

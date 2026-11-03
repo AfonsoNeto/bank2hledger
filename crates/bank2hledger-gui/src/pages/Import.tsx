@@ -245,15 +245,6 @@ export function ImportPage({ workspace }: { workspace: WorkspaceInfo }) {
                   : `${a.files.length} file(s): ${a.files.map((f) => `${f.file_name} (${formatBytes(f.size_bytes)})`).join(", ")}`}
               </Text>
             </div>
-            {a.needs_pdftotext && (
-              <MessageBar intent="warning">
-                <MessageBarBody>
-                  The <b>aqua_pdf</b> profile shells out to <code>pdftotext</code> (Poppler),
-                  which is not bundled with this app. Install Poppler for Windows and put it
-                  on PATH to use this profile.
-                </MessageBarBody>
-              </MessageBar>
-            )}
             {s.error && (
               <MessageBar intent="error">
                 <MessageBarBody>{s.error}</MessageBarBody>

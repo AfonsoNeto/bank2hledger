@@ -43,7 +43,6 @@ export interface AccountInbox {
   account: string;
   profile: string;
   files: InboxFile[];
-  needs_pdftotext: boolean;
 }
 
 export interface PreviewTransaction {
