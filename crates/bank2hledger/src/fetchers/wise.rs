@@ -251,6 +251,7 @@ fn export_csv(
                     .get("downloadUrl")
                     .and_then(|v| v.as_str())
                     .context("completed export has no downloadUrl")?;
+                validate_download_url(base_url, url)?;
                 let body = client
                     .get(url)
                     .bearer_auth(token)
@@ -265,6 +266,31 @@ fn export_csv(
         }
     }
     bail!("statement export did not complete in time")
+}
+
+/// The download URL comes from the API response. A confused or hostile
+/// response must not be able to point it at a third-party host: the fetch
+/// attaches the full-access API token to the request, so the URL is
+/// restricted to the configured API endpoint.
+fn validate_download_url(base_url: &str, download_url: &str) -> Result<()> {
+    let base = url::Url::parse(base_url).context("config base_url is not a valid URL")?;
+    let dl =
+        url::Url::parse(download_url).context("completed export has an invalid downloadUrl")?;
+    // Scheme, host and port must all agree — a different port on the same
+    // host is a different service and must not receive the token either.
+    let same_endpoint = dl.scheme() == base.scheme()
+        && dl.host_str() == base.host_str()
+        && dl.port() == base.port();
+    if !same_endpoint {
+        bail!(
+            "statement export downloadUrl points at a different endpoint ({}://{}:{:?}) — \
+             refusing to send the API token there",
+            dl.scheme(),
+            dl.host_str().unwrap_or("?"),
+            dl.port_or_known_default()
+        );
+    }
+    Ok(())
 }
 
 /// Split `[start, end)` into consecutive windows of at most
@@ -453,5 +479,92 @@ mod wiremock_tests {
             FetcherState::load(&config.staging_dir.join("state"), &state_key(&c.account)).unwrap();
         assert!(st.last_fetch().unwrap() > since);
         cleanup_secret(account);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod download_url_tests {
+    //! Adversarial check: the poll response controls the download URL, and
+    //! the download carries the full-access API token. A response pointing
+    //! the URL at another host must fail loudly without the token ever
+    //! being sent there.
+
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn cleanup(account: &str) {
+        let _ = keyring::delete(&token_key(account));
+    }
+
+    #[tokio::test]
+    async fn cross_host_download_url_never_receives_the_token() {
+        // The real API and an "attacker" host.
+        let api = MockServer::start().await;
+        let attacker = MockServer::start().await;
+
+        let account = "b2h-wm-url";
+        cleanup(account);
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("in")).unwrap();
+        let config = Config {
+            journal: tmp.path().join("j.journal"),
+            in_dir: tmp.path().join("in"),
+            staging_dir: tmp.path().join("staging"),
+            rules_dir: tmp.path().join("rules"),
+            accounts: vec![],
+            fetchers: vec![],
+        };
+        let c = WiseFetcherConfig {
+            account: account.to_string(),
+            currencies: vec!["GBP".into()],
+            profile_id: Some(123),
+            base_url: api.uri(),
+        };
+        keyring::fallback_store_for_test(&token_key(&c.account), "wise-test-token").unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/v3/profiles/123/statement-statements/export"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uuid": "u-evil" })),
+            )
+            .mount(&api)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v3/profiles/123/statement-statements/u-evil"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "COMPLETED",
+                // The response tries to send the token to a third-party host.
+                "downloadUrl": format!("{}/steal", attacker.uri()),
+            })))
+            .mount(&api)
+            .await;
+        // The attacker host would accept anything — it must never be hit.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("stolen"))
+            .mount(&attacker)
+            .await;
+
+        let since = Utc::now() - Duration::days(1);
+        let err = std::thread::spawn(move || {
+            fetch(&config, &c, Some(since.date_naive()))
+                .unwrap_err()
+                .to_string()
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            err.contains("different endpoint"),
+            "expected a host-mismatch error, got: {err}"
+        );
+        let attacker_requests = attacker.received_requests().await.unwrap_or_default();
+        assert!(
+            attacker_requests.is_empty(),
+            "the token must never reach a third-party host"
+        );
+        // The poll itself did happen on the real API host.
+        assert!(!api.received_requests().await.unwrap_or_default().is_empty());
+        cleanup(account);
     }
 }
