@@ -28,16 +28,70 @@ fn client() -> Client {
         .expect("reqwest client")
 }
 
-fn token_key(account: &str) -> String {
+pub fn token_key(account: &str) -> String {
     format!("wise:{account}:token")
 }
 
-fn fetcher_key(c: &WiseFetcherConfig) -> String {
-    format!("wise:{}", c.account)
+pub fn state_key(account: &str) -> String {
+    format!("wise:{account}")
 }
 
 fn state_dir(config: &Config) -> std::path::PathBuf {
     config.staging_dir.join("state")
+}
+
+/// A Wise profile visible to the personal API token.
+pub struct WiseProfile {
+    pub id: u64,
+    pub typ: String,
+    pub name: String,
+}
+
+/// Validate a personal API token and return the profiles it can see. The
+/// token is stored only after the caller decides to proceed.
+pub fn validate_token(base_url: &str, token: &str) -> Result<Vec<WiseProfile>> {
+    let profiles: Value = client()
+        .get(format!("{base_url}/v1/profiles"))
+        .bearer_auth(token)
+        .send()?
+        .error_for_status()
+        .context("token rejected by Wise (check for typos / expiry)")?
+        .json()?;
+    let list = profiles
+        .as_array()
+        .context("unexpected /v1/profiles response shape")?;
+    Ok(list
+        .iter()
+        .map(|p| WiseProfile {
+            id: p.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
+            typ: p
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            name: p
+                .get("fullName")
+                .or_else(|| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string(),
+        })
+        .collect())
+}
+
+/// Store the personal API token for the next fetch.
+pub fn store_token(account: &str, token: &str) -> Result<()> {
+    keyring::store(&token_key(account), token)
+}
+
+/// Bind this fetcher to a Wise profile id and set the initial lookback
+/// window to 31 days.
+pub fn bind_wise_profile(config: &Config, c: &WiseFetcherConfig, profile_id: u64) -> Result<()> {
+    let mut st = FetcherState::load(&state_dir(config), &state_key(&c.account))?;
+    st.set("profile_id", serde_json::Value::Number(profile_id.into()));
+    st.set_last_fetch(Utc::now() - Duration::days(31));
+    st.save(&state_dir(config), &state_key(&c.account))?;
+    Ok(())
 }
 
 pub fn auth(config: &Config, c: &WiseFetcherConfig) -> Result<()> {
@@ -53,36 +107,17 @@ pub fn auth(config: &Config, c: &WiseFetcherConfig) -> Result<()> {
     }
     let token = token.trim().to_string();
 
-    let profiles: Value = client()
-        .get(format!("{}/v1/profiles", c.base_url))
-        .bearer_auth(&token)
-        .send()?
-        .error_for_status()
-        .context("token rejected by Wise (check for typos / expiry)")?
-        .json()?;
-    let list = profiles
-        .as_array()
-        .context("unexpected /v1/profiles response shape")?;
-    if list.is_empty() {
+    let profiles = validate_token(&c.base_url, &token)?;
+    if profiles.is_empty() {
         bail!("no profiles visible to this token");
     }
     println!("\nYour Wise profiles:");
-    for (i, p) in list.iter().enumerate() {
-        let id = p.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-        let typ = p.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let name = p
-            .get("fullName")
-            .or_else(|| p.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        println!("  [{}] {}  {}  {}", i, id, typ, name);
+    for (i, p) in profiles.iter().enumerate() {
+        println!("  [{}] {}  {}  {}", i, p.id, p.typ, p.name);
     }
 
-    let chosen: u64 = if list.len() == 1 {
-        list[0]
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .context("profile missing id")?
+    let chosen: u64 = if profiles.len() == 1 {
+        profiles[0].id
     } else {
         print!("Profile number to bind: ");
         use std::io::Write as _;
@@ -90,16 +125,10 @@ pub fn auth(config: &Config, c: &WiseFetcherConfig) -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         let idx: usize = line.trim().parse().context("enter the row number")?;
-        list.get(idx)
-            .and_then(|p| p.get("id"))
-            .and_then(|v| v.as_u64())
-            .context("invalid row")?
+        profiles.get(idx).map(|p| p.id).context("invalid row")?
     };
 
-    let mut st = FetcherState::load(&state_dir(config), &fetcher_key(c))?;
-    st.set("profile_id", serde_json::Value::Number(chosen.into()));
-    st.set_last_fetch(Utc::now() - Duration::days(31));
-    st.save(&state_dir(config), &fetcher_key(c))?;
+    bind_wise_profile(config, c, chosen)?;
     keyring::store(&token_key(&c.account), &token)?;
     println!("Done. Run `bank2hledger fetch` to pull statements.");
     Ok(())
@@ -108,7 +137,7 @@ pub fn auth(config: &Config, c: &WiseFetcherConfig) -> Result<()> {
 pub fn fetch(config: &Config, c: &WiseFetcherConfig, since: Option<NaiveDate>) -> Result<()> {
     let token = keyring::load(&token_key(&c.account))?
         .context("no stored Wise token — run `bank2hledger auth wise` first")?;
-    let mut st = FetcherState::load(&state_dir(config), &fetcher_key(c))?;
+    let mut st = FetcherState::load(&state_dir(config), &state_key(&c.account))?;
     let profile_id = c
         .profile_id
         .or_else(|| st.get_u64("profile_id"))
@@ -166,7 +195,7 @@ pub fn fetch(config: &Config, c: &WiseFetcherConfig, since: Option<NaiveDate>) -
     }
 
     st.set_last_fetch(now);
-    st.save(&state_dir(config), &fetcher_key(c))?;
+    st.save(&state_dir(config), &state_key(&c.account))?;
     Ok(())
 }
 
@@ -297,5 +326,132 @@ mod tests {
     fn token_key_is_per_account() {
         assert_eq!(token_key("wise-personal"), "wise:wise-personal:token");
         assert_ne!(token_key("a"), token_key("b"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wiremock_tests {
+    //! Recorded-HTTP test pinning the Wise statement-export flow: initiate →
+    //! poll → download, for each configured currency, with bearer auth on
+    //! every call and parseable CSV drops at the end. The mock reports
+    //! `COMPLETED` immediately so the 2s poll sleep never runs.
+
+    use super::*;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn csv_for(currency: &str) -> String {
+        format!(
+            "Transaction ID,Date,Amount,Currency,Description\n\
+             WID-{c}-1,2026-05-01 09:00:00,-10.00,{c},COFFEE SHOP\n\
+             WID-{c}-2,2026-05-02 09:00:00,42.50,{c},TRANSFER IN\n",
+            c = currency
+        )
+    }
+
+    fn wise_config(
+        base_url: &str,
+        account: &str,
+    ) -> (Config, WiseFetcherConfig, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("in")).unwrap();
+        let config = Config {
+            journal: tmp.path().join("j.journal"),
+            in_dir: tmp.path().join("in"),
+            staging_dir: tmp.path().join("staging"),
+            rules_dir: tmp.path().join("rules"),
+            accounts: vec![],
+            fetchers: vec![],
+        };
+        let c = WiseFetcherConfig {
+            account: account.to_string(),
+            currencies: vec!["GBP".into(), "EUR".into()],
+            profile_id: Some(123),
+            base_url: base_url.to_string(),
+        };
+        (config, c, tmp)
+    }
+
+    fn cleanup_secret(account: &str) {
+        let _ = keyring::delete(&format!("wise:{account}:token"));
+    }
+
+    #[tokio::test]
+    async fn statement_export_downloads_parseable_csv_per_currency() {
+        let server = MockServer::start().await;
+        let account = "b2h-wm-wise";
+        cleanup_secret(account);
+        let (config, c, _tmp) = wise_config(&server.uri(), account);
+        keyring::fallback_store_for_test(&token_key(&c.account), "wise-test-token").unwrap();
+
+        for (currency, uuid) in [("GBP", "u-gbp"), ("EUR", "u-eur")] {
+            Mock::given(method("POST"))
+                .and(path("/v3/profiles/123/statement-statements/export"))
+                .and(query_param("currency", currency))
+                .and(query_param("format", "CSV"))
+                .and(query_param("type", "COMPACT"))
+                .and(header("authorization", "Bearer wise-test-token"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "uuid": uuid })),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v3/profiles/123/statement-statements/{uuid}"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "COMPLETED",
+                    "downloadUrl": format!("{}/download/{currency}", server.uri()),
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/download/{currency}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(csv_for(currency)))
+                .mount(&server)
+                .await;
+        }
+
+        let since = Utc::now() - Duration::days(10);
+        let (config2, c2) = (config.clone(), c.clone());
+        std::thread::spawn(move || fetch(&config2, &c2, Some(since.date_naive())).unwrap())
+            .join()
+            .unwrap();
+
+        // One CSV drop per currency, parseable by the real wise_csv profile.
+        let account_config = crate::config::AccountConfig {
+            name: account.into(),
+            profile: "wise_csv".into(),
+            hledger_account: "assets:bank:b2h-wm".into(),
+            generic: None,
+        };
+        for currency in ["GBP", "EUR"] {
+            let mut matches: Vec<_> = std::fs::read_dir(&config.in_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .starts_with(&format!("{account}-wise-{currency}-"))
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "one drop per currency ({currency})");
+            let path = matches.pop().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes, csv_for(currency).as_bytes());
+            let parsed = crate::profiles::wise_csv::parse(&account_config, &bytes).unwrap();
+            assert_eq!(parsed.len(), 2, "{currency}");
+            assert_eq!(
+                parsed[0].external_id.as_deref().unwrap(),
+                format!("WID-{currency}-1")
+            );
+        }
+        // last_fetch advanced so the next fetch starts where this one ended.
+        let st =
+            FetcherState::load(&config.staging_dir.join("state"), &state_key(&c.account)).unwrap();
+        assert!(st.last_fetch().unwrap() > since);
+        cleanup_secret(account);
     }
 }
