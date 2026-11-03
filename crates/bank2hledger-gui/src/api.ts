@@ -130,3 +130,51 @@ export function listRulesFiles(): Promise<FileEntry[]> {
 export function openPath(path: string): Promise<void> {
   return call("open_path", { path });
 }
+
+// --- fetchers ---
+
+export interface FetcherStatus {
+  kind: "monzo" | "wise";
+  account: string;
+  client_id: string | null;
+  currencies: string[];
+  secret_stored: boolean;
+  bound: string | null;
+  last_fetch: string | null;
+}
+
+export interface MonzoAccount {
+  id: string;
+  description: string;
+  currency: string;
+}
+
+export interface WiseProfile {
+  id: number;
+  typ: string;
+  name: string;
+}
+
+export function fetcherStatus(): Promise<FetcherStatus[]> {
+  return call("fetcher_status");
+}
+
+export function authMonzoStart(account: string, clientSecret: string | null): Promise<MonzoAccount[]> {
+  return call("auth_monzo_start", { account, clientSecret });
+}
+
+export function authMonzoBind(account: string, monzoAccountId: string): Promise<void> {
+  return call("auth_monzo_bind", { account, monzoAccountId });
+}
+
+export function authWise(account: string, token: string): Promise<WiseProfile[]> {
+  return call("auth_wise", { account, token });
+}
+
+export function authWiseBind(account: string, profileId: number): Promise<void> {
+  return call("auth_wise_bind", { account, profileId });
+}
+
+export function fetchNow(account: string): Promise<void> {
+  return call("fetch_now", { account });
+}

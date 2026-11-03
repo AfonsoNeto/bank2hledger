@@ -12,6 +12,7 @@ import {
 import {
   HomeRegular,
   ArrowImportRegular,
+  CloudArrowDownRegular,
   DataUsageRegular,
   GridDotsRegular,
   SettingsRegular,
@@ -22,6 +23,7 @@ import { loadWorkspace, initWorkspace, WorkspaceInfo, openPath } from "./api";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Home } from "./pages/Home";
 import { ImportPage } from "./pages/Import";
+import { FetchPage } from "./pages/Fetch";
 import { StatusPage } from "./pages/Status";
 import { Accounts } from "./pages/Accounts";
 import { Rules } from "./pages/Rules";
@@ -88,6 +90,7 @@ const useStyles = makeStyles({
 export type PageId =
   | "home"
   | "import"
+  | "fetch"
   | "status"
   | "accounts"
   | "rules"
@@ -97,6 +100,7 @@ export type PageId =
 const NAV_ITEMS: { id: PageId; label: string; icon: React.ReactElement }[] = [
   { id: "home", label: "Home", icon: <HomeRegular /> },
   { id: "import", label: "Import", icon: <ArrowImportRegular /> },
+  { id: "fetch", label: "Fetch", icon: <CloudArrowDownRegular /> },
   { id: "status", label: "Balances", icon: <DataUsageRegular /> },
   { id: "accounts", label: "Accounts", icon: <GridDotsRegular /> },
   { id: "rules", label: "Rules", icon: <BookOpenRegular /> },
@@ -184,6 +188,7 @@ export function App() {
   const pages: Record<PageId, React.ReactNode> = {
     home: <Home workspace={workspace} go={setPage} reload={() => void reload(null)} />,
     import: <ImportPage workspace={workspace} />,
+    fetch: <FetchPage workspace={workspace} />,
     status: <StatusPage workspace={workspace} />,
     accounts: <Accounts workspace={workspace} />,
     rules: <Rules workspace={workspace} />,

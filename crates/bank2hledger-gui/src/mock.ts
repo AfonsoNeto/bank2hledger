@@ -169,6 +169,37 @@ export function handle(cmd: string, args: Record<string, unknown> = {}): Promise
       return ok(rules);
     case "open_path":
       return ok(undefined);
+    case "fetcher_status":
+      return ok([
+        {
+          kind: "monzo",
+          account: "monzo-personal",
+          client_id: "oauth2client_000000000000000000000000000000",
+          currencies: [],
+          secret_stored: true,
+          bound: "acc_000000000000000000000000000001",
+          last_fetch: "2026-11-03T08:12:00+00:00",
+        },
+        {
+          kind: "wise",
+          account: "wise-personal",
+          client_id: null,
+          currencies: ["GBP", "EUR"],
+          secret_stored: true,
+          bound: null,
+          last_fetch: null,
+        },
+      ]);
+    case "auth_monzo_start":
+      return ok([
+        { id: "acc_000000000000000000000000000001", description: "UK Personal", currency: "GBP" },
+      ]);
+    case "auth_monzo_bind":
+    case "auth_wise_bind":
+    case "fetch_now":
+      return ok(undefined);
+    case "auth_wise":
+      return ok([{ id: 123456, typ: "personal", name: "Afonso Neto" }]);
     default:
       return Promise.reject(new Error(`no mock for command ${cmd}`));
   }
