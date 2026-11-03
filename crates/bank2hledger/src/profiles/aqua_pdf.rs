@@ -28,13 +28,44 @@ pub fn parse(account: &AccountConfig, bytes: &[u8]) -> Result<Vec<Transaction>> 
     parse_text(account, &text)
 }
 
+/// Real monthly statements are well under this; anything larger is not a
+/// statement and would only burn memory in the extractor.
+const MAX_PDF_BYTES: usize = 25 * 1024 * 1024;
+
 /// Extract the statement's text layer in-process. Column separation survives
 /// extraction (verified against real statements' layout engine), so the
 /// line-based row regex keeps working.
+///
+/// The extractor is a parser of untrusted data: malformed input must come
+/// back as an error, never take the process down. `catch_unwind` converts
+/// an extractor panic into the same loud-error path as a parse failure.
 fn pdf_text(bytes: &[u8]) -> Result<String> {
-    pdf_extract::extract_text_from_mem(bytes).with_context(|| {
-        "aqua_pdf: could not extract the text layer — is the file a valid PDF statement?"
-    })
+    if bytes.len() > MAX_PDF_BYTES {
+        bail!(
+            "aqua_pdf: file is {} MB — larger than the {} MB statement limit; \
+             is this really an Aqua statement?",
+            bytes.len() / (1024 * 1024),
+            MAX_PDF_BYTES / (1024 * 1024)
+        );
+    }
+    let result = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes));
+    match result {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(anyhow::anyhow!(
+            "aqua_pdf: could not extract the text layer — is the file a valid PDF statement? ({e})"
+        )),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            bail!(
+                "aqua_pdf: the PDF extractor panicked on this file ({msg}) — \
+                 the statement is likely malformed; please open an issue with the (redacted) file"
+            )
+        }
+    }
 }
 
 /// Parse statement text (as the extractor produces). Split from `parse` so
@@ -132,6 +163,77 @@ pub(crate) fn infer_year(current_year: i32, mon: u32) -> i32 {
 }
 
 use chrono::Datelike;
+
+#[cfg(test)]
+mod adversarial_tests {
+    //! Malformed and hostile PDFs must come back as loud errors through the
+    //! normal parse path — never a panic, never silence, on every platform
+    //! (these tests are not unix-gated: the failure paths are pure Rust).
+
+    use super::*;
+
+    fn acct() -> AccountConfig {
+        AccountConfig {
+            name: "aqua".into(),
+            profile: "aqua_pdf".into(),
+            hledger_account: "liabilities:cards:test".into(),
+            generic: None,
+        }
+    }
+
+    fn assert_clean_error(bytes: &[u8], label: &str) {
+        let err = parse(&acct(), bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected an error"));
+        let msg = format!("{err:#}");
+        assert!(!msg.is_empty(), "{label}: error message empty");
+    }
+
+    #[test]
+    fn empty_file_is_a_clean_error() {
+        assert_clean_error(b"", "empty file");
+    }
+
+    #[test]
+    fn garbage_bytes_are_a_clean_error() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 31 + 7) as u8).collect();
+        assert_clean_error(&bytes, "garbage bytes");
+    }
+
+    #[test]
+    fn truncated_real_statement_is_a_clean_error() {
+        let real = include_bytes!("../../tests/fixtures/aqua-sample.pdf");
+        assert_clean_error(&real[..real.len() / 3], "truncated statement");
+    }
+
+    #[test]
+    fn corrupted_content_stream_yields_loud_no_rows_error() {
+        // Flipping bytes inside the compressed stream may still "extract"
+        // (zero text) — the parser must then fail loudly on zero rows
+        // instead of silently importing nothing.
+        let mut corrupt = include_bytes!("../../tests/fixtures/aqua-sample.pdf").to_vec();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xFF;
+        corrupt[mid / 2] ^= 0xFF;
+        match parse(&acct(), &corrupt) {
+            Ok(txs) => panic!("corrupt stream unexpectedly parsed {txs:?}"),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                assert!(
+                    msg.contains("no transaction rows parsed") || msg.contains("could not extract"),
+                    "unexpected error: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_file_is_rejected_before_extraction() {
+        let bytes = vec![b'A'; MAX_PDF_BYTES + 1];
+        let err = parse(&acct(), &bytes).unwrap_err().to_string();
+        assert!(err.contains("statement limit"), "{err}");
+    }
+}
 
 #[cfg(test)]
 mod tests {
