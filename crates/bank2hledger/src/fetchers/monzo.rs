@@ -33,36 +33,53 @@ fn client() -> Client {
         .expect("reqwest client")
 }
 
-fn secret_key(account: &str) -> String {
+pub fn secret_key(account: &str) -> String {
     format!("monzo:{account}:client_secret")
 }
-fn refresh_key(account: &str) -> String {
+pub fn refresh_key(account: &str) -> String {
     format!("monzo:{account}:refresh_token")
 }
+pub fn state_key(account: &str) -> String {
+    format!("monzo:{account}")
+}
 
-pub fn auth(config: &Config, c: &MonzoFetcherConfig) -> Result<()> {
-    println!("Monzo OAuth setup for account '{}'", c.account);
-    println!(
-        "One-time steps (see docs/fetchers.md):\n  \
-         1. Go to https://developers.monzo.com and create an OAuth client.\n  \
-         2. Set its redirect URL to http://localhost:{}\n  \
-         3. Paste the client id into [[fetchers]] client_id in your config.\n",
-        c.redirect_port
-    );
+/// How long `wait_for_code` waits for the browser callback before giving up.
+const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-    let stored = keyring::load(&secret_key(&c.account))?;
-    let prompt = "Client secret (empty = reuse stored): ".to_string();
-    let secret = rpassword::prompt_password(prompt)?;
-    let secret = if secret.trim().is_empty() {
-        stored.context("no stored client secret — paste it once to store it")?
-    } else {
-        keyring::store(&secret_key(&c.account), secret.trim())?;
-        secret.trim().to_string()
-    };
+/// OAuth tokens from the authorization-code exchange. `refresh_token` is
+/// present only for confidential clients.
+pub struct MonzoTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
 
-    // Browser flow. The state parameter is the CSRF guard for the callback:
-    // it must be unpredictable or a local attacker can complete the flow with
-    // their own code. Fail closed if the OS randomness source is unavailable.
+/// An open Monzo account visible to the token (closed accounts filtered out).
+pub struct MonzoAccount {
+    pub id: String,
+    pub description: String,
+    pub currency: String,
+}
+
+/// Resolve the OAuth client secret: store and use a newly provided one, or
+/// fall back to the stored value. The CLI prompts for it; the GUI collects
+/// it in a dialog and passes it here — either way storage is identical.
+pub fn ensure_client_secret(c: &MonzoFetcherConfig, provided: Option<&str>) -> Result<String> {
+    match provided.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => {
+            keyring::store(&secret_key(&c.account), secret)?;
+            Ok(secret.to_string())
+        }
+        None => keyring::load(&secret_key(&c.account))?
+            .context("no stored client secret — paste it once to store it"),
+    }
+}
+
+/// Bind the loopback listener and build the authorization URL. The returned
+/// state is the CSRF guard that `wait_for_code` validates.
+pub fn begin_auth(c: &MonzoFetcherConfig) -> Result<(TcpListener, String, String)> {
+    // The state parameter is the CSRF guard for the callback: it must be
+    // unpredictable or a local attacker can complete the flow with their own
+    // code. Fail closed if the OS randomness source is unavailable.
     let state = random_state()?;
     let listener = TcpListener::bind((REDIRECT_HOST, c.redirect_port)).with_context(|| {
         format!(
@@ -78,11 +95,30 @@ pub fn auth(config: &Config, c: &MonzoFetcherConfig) -> Result<()> {
         urlencode(&redirect_uri),
         urlencode(&state)
     );
-    println!("Opening browser for Monzo login…\n{}", auth_url);
-    let _ = open::that_detached(&auth_url);
+    Ok((listener, state, auth_url))
+}
 
-    let stream = listener.incoming().next().context("no callback received")?;
-    let mut stream = stream?;
+/// Accept exactly one callback, validate the CSRF state, answer the browser,
+/// and return the authorization code. Times out after five minutes instead
+/// of waiting forever.
+pub fn wait_for_code(listener: TcpListener, state: &str) -> Result<String> {
+    listener.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + CALLBACK_TIMEOUT;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "no OAuth callback within 5 minutes — restart the flow \
+                         and approve the request in the browser"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
     let request = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -96,61 +132,135 @@ pub fn auth(config: &Config, c: &MonzoFetcherConfig) -> Result<()> {
         b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
           <html><body><p>bank2hledger: authorized. You can close this window.</p></body></html>",
     );
-    drop(stream);
+    Ok(code)
+}
 
+/// Exchange the authorization code for access + refresh tokens.
+pub fn exchange_code(
+    c: &MonzoFetcherConfig,
+    secret: &str,
+    redirect_uri: &str,
+    code: &str,
+) -> Result<MonzoTokens> {
     let resp = client()
         .post(format!("{}/oauth2/token", c.base_url))
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", c.client_id.as_str()),
-            ("client_secret", secret.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
-            ("code", code.as_str()),
+            ("client_secret", secret),
+            ("redirect_uri", redirect_uri),
+            ("code", code),
         ])
         .send()?
         .error_for_status()
         .context("token exchange failed (check client_id/secret and redirect URL)")?;
     let tokens: Value = resp.json()?;
-    let refresh = tokens
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .context(
-            "Monzo did not return a refresh token; only confidential clients do — \
-             double-check the client type at developers.monzo.com",
-        )?;
-    keyring::store(&refresh_key(&c.account), &refresh)?;
+    Ok(MonzoTokens {
+        access_token: tokens
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .context("token response missing access_token")?
+            .to_string(),
+        refresh_token: tokens
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    })
+}
 
-    // List accounts so the user can bind this fetcher to one.
-    let access = tokens
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .context("token response missing access_token")?;
+/// Open accounts visible to the access token, in listing order.
+pub fn list_monzo_accounts(base_url: &str, access: &str) -> Result<Vec<MonzoAccount>> {
     let accounts: Value = client()
-        .get(format!("{}/accounts", c.base_url))
+        .get(format!("{base_url}/accounts"))
         .bearer_auth(access)
         .send()?
         .error_for_status()?
         .json()?;
+    Ok(accounts
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|a| !a.get("closed").and_then(|v| v.as_bool()).unwrap_or(false))
+                .filter_map(|a| {
+                    Some(MonzoAccount {
+                        id: a.get("id").and_then(|v| v.as_str())?.to_string(),
+                        description: a
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                        currency: a
+                            .get("currency")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Persist the refresh token for the next run (access tokens are never
+/// stored).
+pub fn store_refresh_token(account: &str, token: &str) -> Result<()> {
+    keyring::store(&refresh_key(account), token)
+}
+
+/// Bind this fetcher to a Monzo account id and set the initial lookback
+/// window to 31 days.
+pub fn bind_monzo_account(config: &Config, c: &MonzoFetcherConfig, account_id: &str) -> Result<()> {
+    let mut st = FetcherState::load(&state_dir(config), &state_key(&c.account))?;
+    st.set(
+        "monzo_account_id",
+        serde_json::Value::String(account_id.to_string()),
+    );
+    st.set_last_fetch(Utc::now() - Duration::days(31));
+    st.save(&state_dir(config), &state_key(&c.account))?;
+    Ok(())
+}
+
+pub fn auth(config: &Config, c: &MonzoFetcherConfig) -> Result<()> {
+    println!("Monzo OAuth setup for account '{}'", c.account);
+    println!(
+        "One-time steps (see docs/fetchers.md):\n  \
+         1. Go to https://developers.monzo.com and create an OAuth client.\n  \
+         2. Set its redirect URL to http://localhost:{}\n  \
+         3. Paste the client id into [[fetchers]] client_id in your config.\n",
+        c.redirect_port
+    );
+
+    let secret = rpassword::prompt_password("Client secret (empty = reuse stored): ")?;
+    let secret = ensure_client_secret(
+        c,
+        Some(&secret)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::as_str),
+    )?;
+
+    let (listener, state, auth_url) = begin_auth(c)?;
+    let redirect_uri = format!("http://localhost:{}", c.redirect_port);
+    println!("Opening browser for Monzo login…\n{}", auth_url);
+    let _ = open::that_detached(&auth_url);
+
+    let code = wait_for_code(listener, &state)?;
+    let tokens = exchange_code(c, &secret, &redirect_uri, &code)?;
+    let refresh = tokens.refresh_token.context(
+        "Monzo did not return a refresh token; only confidential clients do — \
+         double-check the client type at developers.monzo.com",
+    )?;
+    store_refresh_token(&c.account, &refresh)?;
+
+    let accounts = list_monzo_accounts(&c.base_url, &tokens.access_token)?;
     println!("\nYour Monzo accounts:");
-    let mut ids = Vec::new();
-    if let Some(list) = accounts.get("accounts").and_then(|v| v.as_array()) {
-        for a in list {
-            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-            let desc = a.get("description").and_then(|v| v.as_str()).unwrap_or("?");
-            let currency = a.get("currency").and_then(|v| v.as_str()).unwrap_or("?");
-            let closed = a.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
-            if closed {
-                continue;
-            }
-            println!("  {}  {}  ({})", id, desc, currency);
-            ids.push(id.to_string());
-        }
+    for a in &accounts {
+        println!("  {}  {}  ({})", a.id, a.description, a.currency);
     }
-    let chosen = if ids.len() == 1 {
-        println!("Binding to the only account: {}", ids[0]);
-        ids[0].clone()
-    } else if ids.is_empty() {
+    let chosen = if accounts.len() == 1 {
+        println!("Binding to the only account: {}", accounts[0].id);
+        accounts[0].id.clone()
+    } else if accounts.is_empty() {
         bail!("no open Monzo accounts found on this token");
     } else {
         print!("Account id to bind to this fetcher: ");
@@ -158,22 +268,15 @@ pub fn auth(config: &Config, c: &MonzoFetcherConfig) -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         let line = line.trim().to_string();
-        if !ids.iter().any(|id| id == &line) {
+        if !accounts.iter().any(|a| a.id == line) {
             bail!("'{}' is not one of the listed account ids", line);
         }
         line
     };
 
-    let mut st = FetcherState::load(&state_dir(config), &fetcher_key(c))?;
-    st.set("monzo_account_id", serde_json::Value::String(chosen));
-    st.set_last_fetch(Utc::now() - Duration::days(31));
-    st.save(&state_dir(config), &fetcher_key(c))?;
+    bind_monzo_account(config, c, &chosen)?;
     println!("Done. Run `bank2hledger fetch` to pull transactions.");
     Ok(())
-}
-
-fn fetcher_key(c: &MonzoFetcherConfig) -> String {
-    format!("monzo:{}", c.account)
 }
 
 fn state_dir(config: &Config) -> std::path::PathBuf {
@@ -185,7 +288,7 @@ pub fn fetch(config: &Config, c: &MonzoFetcherConfig, since: Option<NaiveDate>) 
         .context("no stored client secret — run `bank2hledger auth monzo` first")?;
     let refresh = keyring::load(&refresh_key(&c.account))?
         .context("no stored refresh token — run `bank2hledger auth monzo` first")?;
-    let mut st = FetcherState::load(&state_dir(config), &fetcher_key(c))?;
+    let mut st = FetcherState::load(&state_dir(config), &state_key(&c.account))?;
     let account_id = st
         .get_str("monzo_account_id")
         .context("no Monzo account bound — run `bank2hledger auth monzo` first")?;
@@ -262,7 +365,7 @@ pub fn fetch(config: &Config, c: &MonzoFetcherConfig, since: Option<NaiveDate>) 
     }];
     let n = store_drops(&config.in_dir, &drops)?;
     st.set_last_fetch(Utc::now());
-    st.save(&state_dir(config), &fetcher_key(c))?;
+    st.save(&state_dir(config), &state_key(&c.account))?;
     println!(
         "monzo[{}]: fetched {} transactions → {}",
         c.account,
@@ -582,5 +685,224 @@ mod pagination_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no created timestamps"), "{err}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wiremock_tests {
+    //! Recorded-HTTP tests against a local wiremock server: they pin the
+    //! Monzo request shapes (refresh grant, transaction pagination) and the
+    //! downstream artifacts (refresh-token rotation, parseable CSV drops) so
+    //! silent API drift or a parsing regression cannot ship unnoticed.
+    //!
+    //! Unix-gated: the secret-seeding helper writes the 0600 fallback file,
+    //! which is a Unix-permissions concept. Blocking reqwest must also stay
+    //! off the tokio runtime thread, hence the plain-thread bridge.
+
+    use super::*;
+    use chrono::TimeZone;
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct TempWs(tempfile::TempDir);
+
+    fn env(base_url: &str, account: &str) -> (Config, MonzoFetcherConfig, TempWs) {
+        let tmp = TempWs(tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(tmp.0.path().join("in")).unwrap();
+        let config = Config {
+            journal: tmp.0.path().join("j.journal"),
+            in_dir: tmp.0.path().join("in"),
+            staging_dir: tmp.0.path().join("staging"),
+            rules_dir: tmp.0.path().join("rules"),
+            accounts: vec![],
+            fetchers: vec![],
+        };
+        let c = MonzoFetcherConfig {
+            account: account.to_string(),
+            redirect_port: 0,
+            client_id: "test-client".to_string(),
+            base_url: base_url.to_string(),
+            auth_url: base_url.to_string(),
+        };
+        (config, c, tmp)
+    }
+
+    fn tx(id: &str, created: &str, amount: &str, description: &str) -> Value {
+        serde_json::json!({
+            "id": id,
+            "created": created,
+            "category": "groceries",
+            "amount": amount,
+            "currency": "GBP",
+            "local_amount": amount,
+            "local_currency": "GBP",
+            "description": description,
+        })
+    }
+
+    fn fixed_time() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap()
+    }
+
+    fn bind_state(config: &Config, c: &MonzoFetcherConfig) {
+        let mut st = FetcherState::load(&state_dir(config), &state_key(&c.account)).unwrap();
+        st.set(
+            "monzo_account_id",
+            serde_json::Value::String("acc_1".into()),
+        );
+        st.set_last_fetch(fixed_time());
+        st.save(&state_dir(config), &state_key(&c.account)).unwrap();
+    }
+
+    fn drop_csv(config: &Config, account: &str) -> String {
+        let mut entries: Vec<_> = std::fs::read_dir(&config.in_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with(&format!("{account}-monzo-"))
+            })
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one drop file expected");
+        std::fs::read_to_string(entries.pop().unwrap()).unwrap()
+    }
+
+    fn cleanup_secrets(account: &str) {
+        let _ = keyring::delete(&format!("monzo:{account}:client_secret"));
+        let _ = keyring::delete(&format!("monzo:{account}:refresh_token"));
+    }
+
+    #[tokio::test]
+    async fn refresh_exchanges_token_rotates_secret_and_drops_parseable_csv() {
+        let server = MockServer::start().await;
+        let account = "b2h-wm-refresh";
+        cleanup_secrets(account);
+        let (config, c, _tmp) = env(&server.uri(), account);
+        keyring::fallback_store_for_test(&secret_key(&c.account), "test-client-secret").unwrap();
+        keyring::fallback_store_for_test(&refresh_key(&c.account), "old-refresh").unwrap();
+        bind_state(&config, &c);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("client_secret=test-client-secret"))
+            .and(body_string_contains("refresh_token=old-refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at-1",
+                "refresh_token": "rotated-refresh"
+            })))
+            .mount(&server)
+            .await;
+        // The `since` cursor must come from the state file's last fetch.
+        Mock::given(method("GET"))
+            .and(path("/transactions"))
+            .and(query_param("since", "2026-05-01T00:00:00Z"))
+            .and(query_param("account_id", "acc_1"))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transactions": [
+                    tx("tx_1", "2026-05-02T09:00:00Z", "-8.75", "COFFEE CO"),
+                    tx("tx_2", "2026-05-03T09:00:00Z", "25.00", "TOP UP"),
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let (config2, c2) = (config.clone(), c.clone());
+        std::thread::spawn(move || fetch(&config2, &c2, None).unwrap())
+            .join()
+            .unwrap();
+
+        // Rotation is persisted for the next run.
+        assert_eq!(
+            keyring::load(&refresh_key(&c.account)).unwrap().as_deref(),
+            Some("rotated-refresh")
+        );
+        // The CSV drop is a drop-in for a manual export: the real profile parses it.
+        let csv = drop_csv(&config, account);
+        let parsed =
+            crate::profiles::monzo_csv::parse(&test_account_config(), csv.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].external_id.as_deref(), Some("tx_1"));
+        assert_eq!(parsed[0].amount.to_string(), "-8.75");
+        // last_fetch advanced past the seeded value.
+        let st = FetcherState::load(&state_dir(&config), &state_key(&c.account)).unwrap();
+        assert!(st.last_fetch().unwrap() > fixed_time());
+        cleanup_secrets(account);
+    }
+
+    fn test_account_config() -> crate::config::AccountConfig {
+        crate::config::AccountConfig {
+            name: "b2h-wm".into(),
+            profile: "monzo_csv".into(),
+            hledger_account: "assets:bank:b2h-wm".into(),
+            generic: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_page_pulls_a_second_page_before_finishing() {
+        let server = MockServer::start().await;
+        let account = "b2h-wm-paginate";
+        cleanup_secrets(account);
+        let (config, c, _tmp) = env(&server.uri(), account);
+        keyring::fallback_store_for_test(&secret_key(&c.account), "test-client-secret").unwrap();
+        keyring::fallback_store_for_test(&refresh_key(&c.account), "old-refresh").unwrap();
+        bind_state(&config, &c);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at-1"
+            })))
+            .mount(&server)
+            .await;
+
+        // Page 1 is exactly the 100-txn page size: the cursor must advance to
+        // the newest `created` timestamp and fetch again.
+        let page1: Vec<Value> = (0..100)
+            .map(|i| {
+                tx(
+                    &format!("p1-{i}"),
+                    &format!("2026-05-02T{:02}:{:02}:00Z", i / 60, i % 60),
+                    "-1.00",
+                    "ROW",
+                )
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/transactions"))
+            .and(query_param("since", "2026-05-01T00:00:00Z"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "transactions": page1 })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/transactions"))
+            .and(query_param("since", "2026-05-02T01:39:00Z"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transactions": [tx("p2-0", "2026-05-03T00:00:00Z", "-2.00", "ROW")]
+            })))
+            .mount(&server)
+            .await;
+
+        let (config2, c2) = (config.clone(), c.clone());
+        std::thread::spawn(move || fetch(&config2, &c2, None).unwrap())
+            .join()
+            .unwrap();
+
+        let csv = drop_csv(&config, account);
+        assert_eq!(csv.lines().count() - 1, 101, "101 transactions expected");
+        let parsed =
+            crate::profiles::monzo_csv::parse(&test_account_config(), csv.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), 101);
+        assert!(parsed
+            .iter()
+            .any(|t| t.external_id.as_deref() == Some("p2-0")));
+        cleanup_secrets(account);
     }
 }
