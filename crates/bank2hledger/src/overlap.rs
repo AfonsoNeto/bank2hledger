@@ -262,20 +262,24 @@ pub fn find_overlaps(
         .filter_map(|t| perspective(t, bank_account))
         .collect();
 
+    // Index the journal by day so each staged row only visits the entries
+    // inside its ±max_days window instead of the whole journal: the pairwise
+    // scan must stay linear-ish when a large export meets a large journal.
+    let mut by_day: std::collections::HashMap<i64, Vec<&Tx>> =
+        std::collections::HashMap::with_capacity(existing.len());
+    for ex in &existing {
+        by_day
+            .entry(ex.date.num_days_from_ce() as i64)
+            .or_default()
+            .push(ex);
+    }
+
     let mut rows = Vec::new();
     for (staged_tx, key) in staged.iter().zip(staged_keys.iter()) {
-        let mut matches: Vec<Warning> = existing
-            .iter()
-            .filter_map(|ex| score_pair(staged_tx, key, ex, params))
-            .collect();
+        let matches = candidates_for_row(staged_tx, key, &by_day, params);
         if matches.is_empty() {
             continue;
         }
-        matches.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
         rows.push(RowMatches {
             staged: staged_tx.clone(),
             staged_key: key.clone(),
@@ -283,6 +287,51 @@ pub fn find_overlaps(
         });
     }
     Ok(rows)
+}
+
+/// Hard cap on retained candidates per staged row: a journal pathologically
+/// dense in same-window, same-amount, same-payee entries must not turn one
+/// import into unbounded memory. The retained set is always the
+/// highest-scoring ones.
+const MAX_CANDIDATES_PER_ROW: usize = 50;
+
+/// All above-threshold matches for one staged row, best-first, capped at
+/// [`MAX_CANDIDATES_PER_ROW`]. Only journal entries whose date falls inside
+/// the ±`max_days` window are visited.
+fn candidates_for_row(
+    staged: &Tx,
+    staged_key: &str,
+    by_day: &std::collections::HashMap<i64, Vec<&Tx>>,
+    params: &Params,
+) -> Vec<Warning> {
+    let mut matches: Vec<Warning> = Vec::new();
+    let sort_best_first = |m: &mut Vec<Warning>| {
+        m.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    };
+    let base = staged.date.num_days_from_ce() as i64;
+    for day in (base - params.max_days)..=(base + params.max_days) {
+        let Some(bucket) = by_day.get(&day) else {
+            continue;
+        };
+        for ex in bucket {
+            if let Some(w) = score_pair(staged, staged_key, ex, params) {
+                matches.push(w);
+                // Keep the running top-K invariant: everything seen so far's
+                // best MAX_CANDIDATES_PER_ROW is retained, bounding memory.
+                if matches.len() >= MAX_CANDIDATES_PER_ROW * 2 {
+                    sort_best_first(&mut matches);
+                    matches.truncate(MAX_CANDIDATES_PER_ROW);
+                }
+            }
+        }
+    }
+    sort_best_first(&mut matches);
+    matches.truncate(MAX_CANDIDATES_PER_ROW);
+    matches
 }
 
 /// Score one pair; `Some` when both hard gates pass and the composite score
@@ -430,11 +479,11 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
 
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    pub(super) fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
     }
 
-    fn tx(date: NaiveDate, payee: &str, amount: &str, counters: &[&str]) -> Tx {
+    pub(super) fn tx(date: NaiveDate, payee: &str, amount: &str, counters: &[&str]) -> Tx {
         Tx {
             date,
             payee: payee.into(),
@@ -444,7 +493,7 @@ mod tests {
         }
     }
 
-    fn params() -> Params {
+    pub(super) fn params() -> Params {
         Params::default()
     }
 
@@ -597,5 +646,104 @@ mod tests {
         // Jaccard penalizes extra tokens: {tesco, stores, 1234} vs {tesco}.
         assert!((payee_similarity("tesco stores 1234", "Tesco") - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(payee_similarity("abc", "xyz"), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod bounded_scan_tests {
+    use super::tests::{d, params, tx};
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A journal pathologically dense in identical entries (duplicated file,
+    /// programmatically generated journal, or a hostile one) must not blow up
+    /// the import: candidates per row are capped, best-first.
+    #[test]
+    fn dense_journal_candidates_are_capped_and_best_first() {
+        let params = params();
+        let staged = tx(
+            d(2026, 9, 1),
+            "Big Landlord",
+            "-1350.00",
+            &["expenses:home:rent"],
+        );
+        let mut by_day: HashMap<i64, Vec<&Tx>> = HashMap::new();
+        let keep: Vec<Tx> = (0..5_000)
+            .map(|_| {
+                tx(
+                    d(2026, 9, 1),
+                    "Big Landlord",
+                    "-1350.00",
+                    &["expenses:home:rent"],
+                )
+            })
+            .collect();
+        for e in &keep {
+            by_day
+                .entry(e.date.num_days_from_ce() as i64)
+                .or_default()
+                .push(e);
+        }
+        let matches = candidates_for_row(&staged, "k", &by_day, &params);
+        assert_eq!(matches.len(), MAX_CANDIDATES_PER_ROW);
+        // Best-first ordering.
+        for w in matches.windows(2) {
+            assert!(w[0].score >= w[1].score);
+        }
+        // The invariant that matters: the retained candidates are all
+        // above-threshold matches (not padding).
+        assert!(matches.iter().all(|w| w.score > 0.0));
+    }
+
+    /// The day-bucketed scan must behave exactly like the old full scan at
+    /// the window edges: +4 and -4 days still match, +5 does not.
+    #[test]
+    fn bucketed_window_matches_edge_days_only() {
+        let params = params();
+        let staged = tx(
+            d(2026, 9, 10),
+            "Big Landlord",
+            "-1350.00",
+            &["expenses:home:rent"],
+        );
+        let entries = vec![
+            tx(
+                d(2026, 9, 6),
+                "Big Landlord",
+                "-1350.00",
+                &["expenses:home:rent"],
+            ), // -4: match
+            tx(
+                d(2026, 9, 14),
+                "Big Landlord",
+                "-1350.00",
+                &["expenses:home:rent"],
+            ), // +4: match
+            tx(
+                d(2026, 9, 5),
+                "Big Landlord",
+                "-1350.00",
+                &["expenses:home:rent"],
+            ), // -5: no
+            tx(
+                d(2026, 9, 15),
+                "Big Landlord",
+                "-1350.00",
+                &["expenses:home:rent"],
+            ), // +5: no
+        ];
+        let mut by_day: HashMap<i64, Vec<&Tx>> = HashMap::new();
+        for e in &entries {
+            by_day
+                .entry(e.date.num_days_from_ce() as i64)
+                .or_default()
+                .push(e);
+        }
+        let matches = candidates_for_row(&staged, "k", &by_day, &params);
+        assert_eq!(matches.len(), 2, "only ±4-day entries may match");
+        assert!(matches
+            .iter()
+            .all(|w| (w.existing.date - d(2026, 9, 6)).num_days().abs() == 0
+                || (w.existing.date - d(2026, 9, 14)).num_days().abs() == 0));
     }
 }
