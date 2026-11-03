@@ -50,12 +50,12 @@ crates/bank2hledger-gui/
 ```
 
 The Tauri crate depends on the core with `default-features = false` (no
-fetchers, fully offline) and is `publish = false` — only the core CLI crate
+fetchers, fully offline, so the GUI can connect and pull from configured Monzo/Wise
+fetchers) and is `publish = false` — only the core CLI crate
 ships to crates.io.
 
 ## Known v1 limitations
 
-- API fetchers (Monzo/Wise) are CLI-only.
 - The MSIX is built unsigned in CI; sign it (`signtool`) or submit via the
   Microsoft Store (which signs at ingestion) before distributing it.
 

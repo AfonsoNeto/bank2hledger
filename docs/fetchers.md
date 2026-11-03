@@ -4,6 +4,8 @@ Fetchers pull transactions from bank APIs and write them into your `in/` directo
 
 Enable them by building with the default `fetch` feature (they're compiled out with `cargo build --no-default-features`, which leaves a tool with zero network code).
 
+Both the CLI (`bank2hledger auth monzo` / `bank2hledger auth wise`) and the Windows GUI's **Fetch page** drive the same setup and pull flow — the GUI stores credentials in the OS keychain exactly like the CLI, and both share the same state files.
+
 ## Monzo
 
 The fetcher uses Monzo's **official API** with a confidential OAuth client and requests only the scopes needed to read transactions and balances. Access tokens are short-lived and never persisted; only the refresh token is stored (in your OS keychain).
