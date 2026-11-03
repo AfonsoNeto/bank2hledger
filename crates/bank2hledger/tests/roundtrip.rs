@@ -78,10 +78,8 @@ fn parses_wise_fixture() {
 
 #[test]
 fn parses_aqua_fixture() {
-    if which_pdftotext().is_none() {
-        eprintln!("skipping: pdftotext not installed");
-        return;
-    }
+    // Extraction is bundled (pdf-extract), so this runs everywhere — no
+    // poppler requirement anymore.
     let mut account = test_account("aqua_pdf");
     account.hledger_account = "liabilities:cards:test".to_string();
     let txs = bank2hledger::profiles::parse_file(&account, &fixture("aqua-sample.pdf")).unwrap();
@@ -94,14 +92,6 @@ fn parses_aqua_fixture() {
     // …and payment rows are skipped entirely: the paying bank's own import
     // already posts them to the liability account.
     assert!(!txs.iter().any(|t| t.payee.contains("PAYMENT RECEIVED")));
-}
-
-fn which_pdftotext() -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|p| p.join("pdftotext"))
-            .find(|p| p.is_file())
-    })
 }
 
 #[test]

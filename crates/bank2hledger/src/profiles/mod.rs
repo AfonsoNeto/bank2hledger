@@ -19,25 +19,17 @@ use crate::model::Transaction;
 
 /// Parse a raw export file for `account` into normalized transactions.
 pub fn parse_file(account: &AccountConfig, path: &std::path::Path) -> Result<Vec<Transaction>> {
-    let parse = |bytes: &[u8]| -> Result<Vec<Transaction>> {
-        match account.profile.as_str() {
-            "monzo_csv" => monzo_csv::parse(account, bytes),
-            "revolut_xls" => revolut_xls::parse(account, path, bytes),
-            "revolut_csv" => revolut_csv::parse(account, path, bytes),
-            "wise_csv" => wise_csv::parse(account, bytes),
-            "aqua_pdf" => aqua_pdf::parse(account, path),
-            "generic_csv" => generic_csv::parse(account, bytes),
-            other => bail!("unknown profile '{}'", other),
-        }
-    };
-
-    if account.profile == "aqua_pdf" {
-        // PDF parser shells out to pdftotext; it never reads raw bytes.
-        return aqua_pdf::parse(account, path);
-    }
-
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let txs = parse(&bytes).with_context(|| {
+    let txs = match account.profile.as_str() {
+        "monzo_csv" => monzo_csv::parse(account, &bytes),
+        "revolut_xls" => revolut_xls::parse(account, path, &bytes),
+        "revolut_csv" => revolut_csv::parse(account, path, &bytes),
+        "wise_csv" => wise_csv::parse(account, &bytes),
+        "aqua_pdf" => aqua_pdf::parse(account, &bytes),
+        "generic_csv" => generic_csv::parse(account, &bytes),
+        other => bail!("unknown profile '{}'", other),
+    }
+    .with_context(|| {
         format!(
             "parsing {} with profile '{}' — if the columns look right but parsing still fails, \
              the export format may have changed; please open an issue",

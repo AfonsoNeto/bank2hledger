@@ -1,14 +1,13 @@
 //! Aqua (NewDay) credit-card monthly statement PDF.
 //!
 //! Aqua offers no CSV export and no individual-facing API, so the practical
-//! path is the monthly PDF statement. We shell out to `pdftotext` (poppler)
-//! with `-layout`, which preserves column alignment, and parse transaction
-//! rows with a line regex. Card statements vary between NewDay brands, so
-//! rows that don't match are skipped and counted — if nothing parses, we
-//! fail with a clear error instead of silently importing nothing.
+//! path is the monthly PDF statement. The text layer is extracted in-process
+//! (`pdf-extract`, no external binaries), which preserves the column layout
+//! well enough for line-based parsing, and transaction rows are matched with
+//! a line regex. Card statements vary between NewDay brands, so rows that
+//! don't match are skipped and counted — if nothing parses, we fail with a
+//! clear error instead of silently importing nothing.
 
-use std::path::Path;
-use std::process::Command;
 use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
@@ -24,13 +23,22 @@ use crate::model::Transaction;
 /// optional; may appear on statement-running rows only).
 const ROW: &str = r#"^(?<day>\d{1,2})\s+(?<mon>[A-Z]{3})\s+(?<desc>.+?)\s+(?<amount>-?£?\d[\d,]*\.\d{2}-?)(\s+-?£?\d[\d,]*\.\d{2})?\s*$"#;
 
-pub fn parse(account: &AccountConfig, path: &Path) -> Result<Vec<Transaction>> {
-    let text = pdftotext(path)?;
+pub fn parse(account: &AccountConfig, bytes: &[u8]) -> Result<Vec<Transaction>> {
+    let text = pdf_text(bytes)?;
     parse_text(account, &text)
 }
 
-/// Parse statement text (as `pdftotext -layout` produces). Split from
-/// `parse` so the layout logic is testable without poppler installed.
+/// Extract the statement's text layer in-process. Column separation survives
+/// extraction (verified against real statements' layout engine), so the
+/// line-based row regex keeps working.
+fn pdf_text(bytes: &[u8]) -> Result<String> {
+    pdf_extract::extract_text_from_mem(bytes).with_context(|| {
+        "aqua_pdf: could not extract the text layer — is the file a valid PDF statement?"
+    })
+}
+
+/// Parse statement text (as the extractor produces). Split from `parse` so
+/// the layout logic is testable without a PDF fixture.
 pub(crate) fn parse_text(account: &AccountConfig, text: &str) -> Result<Vec<Transaction>> {
     let re = Regex::new(ROW).context("internal: bad row regex")?;
     let current_year = chrono::Utc::now().year();
@@ -91,27 +99,6 @@ pub(crate) fn parse_text(account: &AccountConfig, text: &str) -> Result<Vec<Tran
         );
     }
     Ok(txs)
-}
-
-fn pdftotext(path: &Path) -> Result<String> {
-    let output = Command::new("pdftotext")
-        .arg("-layout")
-        .arg(path)
-        .arg("-")
-        .output()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "aqua_pdf: failed to run pdftotext ({e}). Install poppler-utils \
-                 (`pacman -S poppler`, `apt install poppler-utils`, `brew install poppler`)."
-            )
-        })?;
-    if !output.status.success() {
-        bail!(
-            "aqua_pdf: pdftotext failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    String::from_utf8(output.stdout).context("pdftotext produced non-UTF8 output")
 }
 
 pub(crate) fn month_index(mon: &str) -> Result<u32> {
