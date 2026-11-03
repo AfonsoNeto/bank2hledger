@@ -13,10 +13,13 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-bank2hledger = { path = "../../bank2hledger", default-features = false }
+# The GUI includes the fetch feature so it can connect and pull from the
+# configured Monzo/Wise fetchers, exactly like the CLI.
+bank2hledger = { path = "../../bank2hledger", features = ["fetch"] }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 dirs = "5.0"
+open = "5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = [] }

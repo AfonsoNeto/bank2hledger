@@ -469,3 +469,250 @@ pub fn open_path(path: String, state: tauri::State<AppState>) -> Result<(), Stri
     }
     tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
 }
+
+// --- fetcher commands ---
+
+use bank2hledger::fetchers::{self, monzo as monzo_api, state::FetcherState, wise as wise_api};
+
+#[derive(Serialize)]
+pub struct FetcherStatus {
+    /// "monzo" or "wise".
+    pub kind: String,
+    /// The bank2hledger account name this fetcher pulls for.
+    pub account: String,
+    /// Monzo only: the registered OAuth client id (not a secret).
+    pub client_id: Option<String>,
+    /// Wise only: the currencies pulled.
+    pub currencies: Vec<String>,
+    /// A client secret / API token is already stored for this fetcher.
+    pub secret_stored: bool,
+    /// The bound Monzo account id / Wise profile id, once connected.
+    pub bound: Option<String>,
+    /// RFC3339 timestamp of the last successful fetch.
+    pub last_fetch: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct MonzoAccountDto {
+    pub id: String,
+    pub description: String,
+    pub currency: String,
+}
+
+#[derive(Serialize)]
+pub struct WiseProfileDto {
+    pub id: u64,
+    pub typ: String,
+    pub name: String,
+}
+
+fn monzo_fetcher(
+    config: &config::Config,
+    account: &str,
+) -> Result<config::MonzoFetcherConfig, String> {
+    for f in &config.fetchers {
+        if let config::FetcherConfig::Monzo(c) = f {
+            if c.account == account {
+                return Ok(c.clone());
+            }
+        }
+    }
+    Err(format!(
+        "no monzo fetcher configured for account '{account}'"
+    ))
+}
+
+fn wise_fetcher(
+    config: &config::Config,
+    account: &str,
+) -> Result<config::WiseFetcherConfig, String> {
+    for f in &config.fetchers {
+        if let config::FetcherConfig::Wise(c) = f {
+            if c.account == account {
+                return Ok(c.clone());
+            }
+        }
+    }
+    Err(format!(
+        "no wise fetcher configured for account '{account}'"
+    ))
+}
+
+fn stored(key: &str) -> bool {
+    matches!(fetchers::keyring::load(key), Ok(Some(_)))
+}
+
+fn state_for(config: &config::Config, key: &str) -> Option<FetcherState> {
+    FetcherState::load(&config.staging_dir.join("state"), key).ok()
+}
+
+#[tauri::command]
+pub async fn fetcher_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<FetcherStatus>, String> {
+    let (_, config) = current_workspace(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config
+            .fetchers
+            .iter()
+            .map(|f| match f {
+                config::FetcherConfig::Monzo(c) => {
+                    let st = state_for(&config, &monzo_api::state_key(&c.account));
+                    Ok(FetcherStatus {
+                        kind: "monzo".into(),
+                        account: c.account.clone(),
+                        client_id: Some(c.client_id.clone()),
+                        currencies: vec![],
+                        secret_stored: stored(&monzo_api::secret_key(&c.account)),
+                        bound: st.as_ref().and_then(|s| s.get_str("monzo_account_id")),
+                        last_fetch: st
+                            .as_ref()
+                            .and_then(|s| s.last_fetch())
+                            .map(|t| t.to_rfc3339()),
+                    })
+                }
+                config::FetcherConfig::Wise(c) => {
+                    let st = state_for(&config, &wise_api::state_key(&c.account));
+                    Ok(FetcherStatus {
+                        kind: "wise".into(),
+                        account: c.account.clone(),
+                        client_id: None,
+                        currencies: c.currencies.clone(),
+                        secret_stored: stored(&wise_api::token_key(&c.account)),
+                        bound: st
+                            .as_ref()
+                            .and_then(|s| s.get_u64("profile_id"))
+                            .map(|id| id.to_string()),
+                        last_fetch: st
+                            .as_ref()
+                            .and_then(|s| s.last_fetch())
+                            .map(|t| t.to_rfc3339()),
+                    })
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Run the full Monzo OAuth flow: open the browser, wait (up to five
+/// minutes) for the loopback callback, exchange the code, store the refresh
+/// token, and return the open accounts to bind. Binding is a separate
+/// command so the user can choose when several accounts are visible.
+#[tauri::command]
+pub async fn auth_monzo_start(
+    account: String,
+    client_secret: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<MonzoAccountDto>, String> {
+    let (_, config) = current_workspace(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = monzo_fetcher(&config, &account)?;
+        let secret = monzo_api::ensure_client_secret(
+            &c,
+            client_secret.as_deref().filter(|s| !s.trim().is_empty()),
+        )
+        .map_err(err)?;
+        let (listener, csrf, auth_url) = monzo_api::begin_auth(&c).map_err(err)?;
+        let _ = open::that_detached(&auth_url);
+        let code = monzo_api::wait_for_code(listener, &csrf).map_err(err)?;
+        let redirect_uri = format!("http://localhost:{}", c.redirect_port);
+        let tokens = monzo_api::exchange_code(&c, &secret, &redirect_uri, &code).map_err(err)?;
+        let refresh = tokens.refresh_token.ok_or(
+            "Monzo did not return a refresh token; only confidential clients do — \
+             check the client type at developers.monzo.com",
+        )?;
+        monzo_api::store_refresh_token(&c.account, &refresh).map_err(err)?;
+        Ok(
+            monzo_api::list_monzo_accounts(&c.base_url, &tokens.access_token)
+                .map_err(err)?
+                .into_iter()
+                .map(|a| MonzoAccountDto {
+                    id: a.id,
+                    description: a.description,
+                    currency: a.currency,
+                })
+                .collect(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn auth_monzo_bind(
+    account: String,
+    monzo_account_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let (_, config) = current_workspace(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = monzo_fetcher(&config, &account)?;
+        monzo_api::bind_monzo_account(&config, &c, &monzo_account_id).map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Validate a Wise personal API token, store it for fetches, and return the
+/// visible profiles to bind. (The token is stored here rather than at bind
+/// time so a dialog crash can't lose it; an unbound token simply errors with
+/// "no Wise profile bound" on the next fetch.)
+#[tauri::command]
+pub async fn auth_wise(
+    account: String,
+    token: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<WiseProfileDto>, String> {
+    let (_, config) = current_workspace(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = wise_fetcher(&config, &account)?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err("empty token".to_string());
+        }
+        let profiles = wise_api::validate_token(&c.base_url, token).map_err(err)?;
+        if profiles.is_empty() {
+            return Err("no profiles visible to this token".to_string());
+        }
+        wise_api::store_token(&c.account, token).map_err(err)?;
+        Ok(profiles
+            .into_iter()
+            .map(|p| WiseProfileDto {
+                id: p.id,
+                typ: p.typ,
+                name: p.name,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn auth_wise_bind(
+    account: String,
+    profile_id: u64,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let (_, config) = current_workspace(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = wise_fetcher(&config, &account)?;
+        wise_api::bind_wise_profile(&config, &c, profile_id).map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Pull new transactions for one account into the inbox; the review happens
+/// on the Import page, exactly like the CLI's fetch → import --dry-run loop.
+#[tauri::command]
+pub async fn fetch_now(account: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let (_, config) = current_workspace(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        fetchers::run(&config, Some(&account), None).map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

@@ -15,7 +15,13 @@ fn main() {
             commands::run_import,
             commands::get_status,
             commands::list_rules_files,
-            commands::open_path
+            commands::open_path,
+            commands::fetcher_status,
+            commands::auth_monzo_start,
+            commands::auth_monzo_bind,
+            commands::auth_wise,
+            commands::auth_wise_bind,
+            commands::fetch_now
         ])
         .run(tauri::generate_context!())
         .expect("error while running the bank2hledger GUI");
