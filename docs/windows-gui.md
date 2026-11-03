@@ -55,9 +55,6 @@ ships to crates.io.
 
 ## Known v1 limitations
 
-- The `aqua_pdf` profile shells out to `pdftotext` (Poppler), which is not
-  bundled — the UI warns when an account uses that profile. A follow-up
-  should swap in a bundled PDF extractor behind the profile trait.
 - API fetchers (Monzo/Wise) are CLI-only.
 - The MSIX is built unsigned in CI; sign it (`signtool`) or submit via the
   Microsoft Store (which signs at ingestion) before distributing it.

@@ -92,7 +92,7 @@ You can — bank2hledger builds on it. What it adds:
 | Monzo    | `monzo_csv`    | ✅ `monzo`   | fetcher uses the official API (OAuth, read-only) |
 | Revolut  | `revolut_xls` or `revolut_csv` | — | no official personal API; an unofficial fetcher is on the roadmap |
 | Wise     | `wise_csv`     | ✅ `wise`    | fetcher uses personal API tokens (full-access; not scoping-able) |
-| Aqua (NewDay) | `aqua_pdf` | —          | monthly PDF statement → `pdftotext`; no CSV export exists |
+| Aqua (NewDay) | `aqua_pdf` | —          | monthly PDF statement parsed in-process; no CSV export exists |
 | *any bank* | `generic_csv` | —          | describe your bank's CSV in config; no code needed |
 
 Contributions for more banks are very welcome — Starling, Chase UK, NatWest, N26 and Amex would all be small profiles. See [docs/adding-a-profile.md](docs/adding-a-profile.md).
@@ -105,7 +105,7 @@ Contributions for more banks are very welcome — Starling, Chase UK, NatWest, N
 $ cargo install bank2hledger      # or grab a binary from Releases
 ```
 
-Requires [hledger](https://hledger.org/install.html) on `$PATH`. Aqua PDF parsing additionally needs `pdftotext` (poppler-utils).
+Requires [hledger](https://hledger.org/install.html) on `$PATH`. PDF parsing is bundled — no other external tools.
 
 ### Windows GUI
 

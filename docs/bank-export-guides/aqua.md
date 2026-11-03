@@ -4,7 +4,7 @@ Aqua offers **no CSV export and no customer-facing API**, so bank2hledger parses
 
 1. In the Aqua app (or the aquacard.co.uk account manager), open Statements.
 2. Download the PDF statement(s) into `in/` named after the account: `aqua-2026-05.pdf`.
-3. Requires `pdftotext` (poppler-utils) on your PATH.
+3. Nothing else — PDF text extraction is bundled, no external tools needed.
 
 ## Notes
 

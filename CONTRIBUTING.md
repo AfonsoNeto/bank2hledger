@@ -15,7 +15,7 @@ $ git clone <repo> && cd bank2hledger
 $ cargo test          # parser tests always run; end-to-end tests need hledger
 ```
 
-Install hledger for the full suite (`apt install hledger`, `brew install hledger`, or see https://hledger.org/install.html). Optional: `pdftotext` (poppler-utils) for the Aqua profile test.
+Install hledger for the full suite (`apt install hledger`, `brew install hledger`, or see https://hledger.org/install.html).
 
 ## Good first issues
 
