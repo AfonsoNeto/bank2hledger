@@ -688,16 +688,16 @@ mod pagination_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod wiremock_tests {
     //! Recorded-HTTP tests against a local wiremock server: they pin the
     //! Monzo request shapes (refresh grant, transaction pagination) and the
     //! downstream artifacts (refresh-token rotation, parseable CSV drops) so
     //! silent API drift or a parsing regression cannot ship unnoticed.
     //!
-    //! Unix-gated: the secret-seeding helper writes the 0600 fallback file,
-    //! which is a Unix-permissions concept. Blocking reqwest must also stay
-    //! off the tokio runtime thread, hence the plain-thread bridge.
+    //! The secret-seeding helper writes the keyring's 0600 fallback file on
+    //! Unix (no permission tightening on Windows). Blocking reqwest must
+    //! stay off the tokio runtime thread, hence the plain-thread bridge.
 
     use super::*;
     use chrono::TimeZone;

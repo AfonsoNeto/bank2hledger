@@ -108,17 +108,21 @@ pub fn load(key: &str) -> Result<Option<String>> {
     }
 }
 
-#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn fallback_store_for_test(key: &str, secret: &str) -> Result<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let path = fallback_path(key)?;
     std::fs::write(&path, secret)?;
-    // Simulate a file created under a loose umask before bank2hledger wrote it.
-    let mut loose = std::fs::metadata(&path)?.permissions();
-    loose.set_mode(0o644);
-    std::fs::set_permissions(&path, loose)?;
-    enforce_secret_file_permissions(&path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Simulate a file created under a loose umask before bank2hledger
+        // wrote it, then let the write path tighten it again.
+        let mut loose = std::fs::metadata(&path)?.permissions();
+        loose.set_mode(0o644);
+        std::fs::set_permissions(&path, loose)?;
+        enforce_secret_file_permissions(&path)?;
+    }
     Ok(path)
 }
 

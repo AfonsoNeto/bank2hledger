@@ -355,7 +355,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod wiremock_tests {
     //! Recorded-HTTP test pinning the Wise statement-export flow: initiate →
     //! poll → download, for each configured currency, with bearer auth on
@@ -482,7 +482,7 @@ mod wiremock_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod download_url_tests {
     //! Adversarial check: the poll response controls the download URL, and
     //! the download carries the full-access API token. A response pointing

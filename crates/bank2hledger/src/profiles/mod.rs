@@ -46,6 +46,9 @@ pub fn parse_file(account: &AccountConfig, path: &std::path::Path) -> Result<Vec
 /// Files dropped into `in_dir` bind to an account by filename prefix:
 /// `<name>.csv`, `<name>-anything.xls`, `<name>_anything.pdf`, etc.
 /// This keeps a multi-account setup unambiguous — there is no guessing.
+/// Matching is case-sensitive on every platform (including Windows, where
+/// the filesystem is not): a mis-cased file is simply not picked up, which
+/// fails safe — a file can never bind to the wrong account by casing.
 pub fn matches_account(file_name: &str, account_name: &str) -> bool {
     if file_name == account_name {
         return true;
