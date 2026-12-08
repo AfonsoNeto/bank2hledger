@@ -37,6 +37,10 @@ const SEEDS: &[(&str, &str)] = &[
     ("shell|esso|texaco|bp pulse|bp connect", "expenses:car:fuel"),
 ];
 
+/// The counter-account the starter rules send unmatched rows to. Rows that
+/// land here are the uncategorized ones `import -i` offers to categorize.
+pub const CATCH_ALL_ACCOUNT: &str = "expenses:other";
+
 pub fn rules_path(config_dir_rules: &Path, account: &AccountConfig) -> std::path::PathBuf {
     config_dir_rules.join(format!("{}.rules", account.name))
 }
@@ -59,10 +63,10 @@ pub fn generate_starter(account: &AccountConfig) -> String {
     ));
 
     // Catch-all first: later (more specific) matching blocks override it.
-    out.push_str(
+    out.push_str(&format!(
         "# Catch-all: anything not matched below lands here for review.\n\
-         account2 expenses:other\n\n",
-    );
+         account2 {CATCH_ALL_ACCOUNT}\n\n"
+    ));
 
     out.push_str("# --- category mappings: regex on description → expense account ---\n");
     for (pattern, acct) in SEEDS {
