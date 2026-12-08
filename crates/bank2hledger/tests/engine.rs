@@ -909,6 +909,8 @@ fn categorizing_appends_a_rule_and_imports_under_the_chosen_account() {
         outcomes[0].rules_added,
         vec![NewRule::new("^CORNER SHOP 12$", "expenses:groceries:corner").unwrap()]
     );
+    // Only the gym row, left in the catch-all, is still uncategorized.
+    assert_eq!(outcomes[0].uncategorized, 1);
     let rules = std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap();
     assert!(
         rules.ends_with("if %description ^CORNER SHOP 12$\n  account2 expenses:groceries:corner\n"),

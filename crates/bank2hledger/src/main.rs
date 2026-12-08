@@ -91,6 +91,27 @@ fn run() -> Result<()> {
                         println!("    if %description {}  →  {}", rule.pattern, rule.account);
                     }
                 }
+                if o.uncategorized > 0 {
+                    #[cfg(feature = "interactive")]
+                    let hint = if interactive {
+                        ""
+                    } else {
+                        " (re-run with --interactive to pick their accounts)"
+                    };
+                    #[cfg(not(feature = "interactive"))]
+                    let hint = "";
+                    println!(
+                        "  {} transaction(s) {} {}{}",
+                        o.uncategorized,
+                        if dry_run {
+                            "would land in"
+                        } else {
+                            "landed in"
+                        },
+                        bank2hledger::rules::CATCH_ALL_ACCOUNT,
+                        hint
+                    );
+                }
                 #[cfg(feature = "interactive")]
                 if o.skipped_as_duplicates == 0 && !o.warnings.is_empty() {
                     println!(

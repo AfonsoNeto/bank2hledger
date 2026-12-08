@@ -39,6 +39,9 @@ pub struct ImportOutcome {
     /// Categorization rules the user confirmed during an interactive run,
     /// appended to the account's rules file (on a dry run, only previewed).
     pub rules_added: Vec<rules::NewRule>,
+    /// Rows of the batch that post to the catch-all account (after any
+    /// rules added this run): the ones still waiting for a category.
+    pub uncategorized: usize,
 }
 
 /// A decision callback for [`run_interactive`]: given a staged row with
@@ -310,6 +313,7 @@ fn import_account(
             preview: None,
             warnings: vec![],
             rules_added: vec![],
+            uncategorized: 0,
         });
     }
 
@@ -345,6 +349,7 @@ fn import_account(
             preview: None,
             warnings: vec![],
             rules_added: vec![],
+            uncategorized: 0,
         });
     }
 
@@ -484,6 +489,14 @@ fn import_account(
         }
         Some(out)
     };
+    let uncategorized = if accepted.is_empty() {
+        0
+    } else {
+        // Best effort: a count that can't be rendered is just not reported.
+        overlap::render_staged(&staging_csv, &import_rules, &account.hledger_account)
+            .map(|rows| rows.iter().filter(|t| in_catch_all(t)).count())
+            .unwrap_or(0)
+    };
     let preview = output
         .as_ref()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
@@ -504,7 +517,14 @@ fn import_account(
         preview,
         warnings: flagged_rows,
         rules_added,
+        uncategorized,
     })
+}
+
+fn in_catch_all(tx: &overlap::Tx) -> bool {
+    tx.counter_accounts
+        .iter()
+        .any(|a| a == rules::CATCH_ALL_ACCOUNT)
 }
 
 /// Offer each staged row the rules send to the catch-all account to
@@ -529,11 +549,6 @@ fn categorize_rows(
         rules::append_rules(working_rules, added)
     };
     let bank = account.hledger_account.as_str();
-    let in_catch_all = |tx: &overlap::Tx| {
-        tx.counter_accounts
-            .iter()
-            .any(|a| a == rules::CATCH_ALL_ACCOUNT)
-    };
 
     let mut added: Vec<rules::NewRule> = Vec::new();
     write_working(&added)?;
