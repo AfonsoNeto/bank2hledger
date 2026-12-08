@@ -235,23 +235,12 @@ pub fn find_overlaps(
     staged_keys: &[String],
     params: &Params,
 ) -> Result<Vec<RowMatches>> {
-    // Predicted view of the staged rows: this runs the *user's* rules via
-    // hledger itself, so counter-accounts are exactly what import will post.
-    let staged_json = print_json(&[
-        "-f",
-        staging_csv.to_str().context("staging path not UTF-8")?,
-        "--rules",
-        rules.to_str().context("rules path not UTF-8")?,
-    ])?;
     // The staging rows are date-sorted and their dedup keys collected in
     // that same order; hledger print preserves input order, so zipping the
     // printed transactions with the keys keeps them aligned. A length
     // mismatch would mean a parsing surprise — be conservative and skip
     // flagging entirely rather than mis-attribute warnings.
-    let staged: Vec<Tx> = staged_json
-        .into_iter()
-        .filter_map(|t| perspective(t, bank_account))
-        .collect();
+    let staged = render_staged(staging_csv, rules, bank_account)?;
     if staged.len() != staged_keys.len() {
         return Ok(vec![]);
     }
@@ -332,6 +321,26 @@ fn candidates_for_row(
     sort_best_first(&mut matches);
     matches.truncate(MAX_CANDIDATES_PER_ROW);
     matches
+}
+
+/// Predicted view of the staged rows, in staging order: runs the *user's*
+/// rules via hledger itself, so counter-accounts are exactly what import
+/// will post.
+pub(crate) fn render_staged(
+    staging_csv: &Path,
+    rules: &Path,
+    bank_account: &str,
+) -> Result<Vec<Tx>> {
+    let staged_json = print_json(&[
+        "-f",
+        staging_csv.to_str().context("staging path not UTF-8")?,
+        "--rules",
+        rules.to_str().context("rules path not UTF-8")?,
+    ])?;
+    Ok(staged_json
+        .into_iter()
+        .filter_map(|t| perspective(t, bank_account))
+        .collect())
 }
 
 /// Score one pair; `Some` when both hard gates pass and the composite score
