@@ -40,7 +40,7 @@ fn run() -> Result<()> {
                         dry_run,
                         since,
                         &mut |row| choose_duplicate(row),
-                        &mut |_| Ok(None),
+                        &mut |request| choose_category(request),
                     )?
                 } else {
                     engine::run(&config, &account, dry_run, since)?
@@ -72,6 +72,23 @@ fn run() -> Result<()> {
                     (_, None) => {
                         total_new += o.new_count;
                         println!("{}: {} new transaction(s)", o.account, o.new_count);
+                    }
+                }
+                if !o.rules_added.is_empty() {
+                    let account = config.account(&o.account)?;
+                    let path = bank2hledger::rules::rules_path(&config.rules_dir, account);
+                    println!(
+                        "  {} rule(s) {} {}:",
+                        o.rules_added.len(),
+                        if dry_run {
+                            "would be added to"
+                        } else {
+                            "added to"
+                        },
+                        path.display()
+                    );
+                    for rule in &o.rules_added {
+                        println!("    if %description {}  →  {}", rule.pattern, rule.account);
                     }
                 }
                 #[cfg(feature = "interactive")]
@@ -155,6 +172,67 @@ fn choose_duplicate(row: &bank2hledger::overlap::RowMatches) -> anyhow::Result<b
 
     // Esc counts as "None"; Ctrl-C aborts the import before anything is written.
     Ok(!matches!(selection, Some(i) if i < none_index))
+}
+
+/// Interactive categorization (type to filter): pick the account for a row
+/// the rules left in the catch-all, then confirm or edit the rule's pattern,
+/// prefilled to match this description exactly. Esc or "Leave" keeps the
+/// row (and the rest of this payee's rows) in the catch-all.
+#[cfg(feature = "interactive")]
+fn choose_category(
+    request: &engine::CategorizeRequest,
+) -> anyhow::Result<Option<bank2hledger::rules::NewRule>> {
+    use bank2hledger::rules::{exact_description_pattern, NewRule, CATCH_ALL_ACCOUNT};
+    use dialoguer::theme::ColorfulTheme;
+    use dialoguer::{FuzzySelect, Input};
+
+    let row = request.row;
+    println!(
+        "\nUncategorized ({} left): {} {} {}{}  →  {}",
+        request.remaining,
+        row.date,
+        row.payee,
+        row.amount.normalize(),
+        row.currency,
+        CATCH_ALL_ACCOUNT
+    );
+    if let Some(error) = &request.error {
+        println!("  ✗ {error}");
+    }
+
+    let theme = ColorfulTheme::default();
+    let mut items = vec![
+        format!("Leave in {CATCH_ALL_ACCOUNT}"),
+        "New account…".to_string(),
+    ];
+    items.extend(request.known_accounts.iter().cloned());
+    let selection = FuzzySelect::with_theme(&theme)
+        .with_prompt("Account (type to filter)")
+        .items(&items)
+        .default(0)
+        .interact_opt()
+        .context("interactive selection failed")?;
+    let account = match selection {
+        None | Some(0) => return Ok(None),
+        Some(1) => Input::<String>::with_theme(&theme)
+            .with_prompt("New account")
+            .validate_with(|a: &String| NewRule::new("x", a).map(|_| ()).map_err(|e| e.to_string()))
+            .interact_text()
+            .context("interactive input failed")?,
+        Some(i) => items[i].clone(),
+    };
+
+    let pattern = Input::<String>::with_theme(&theme)
+        .with_prompt("Rule: description matches (regex, edit or Enter)")
+        .with_initial_text(exact_description_pattern(&row.payee))
+        .validate_with(|p: &String| {
+            NewRule::new(p, &account)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .interact_text()
+        .context("interactive input failed")?;
+    Ok(Some(NewRule::new(&pattern, &account)?))
 }
 
 #[cfg(feature = "fetch")]
