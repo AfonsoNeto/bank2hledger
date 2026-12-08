@@ -21,12 +21,12 @@ jobs:
           # Only main writes the cache: PRs restore it but don't each save
           # a multi-GB copy that would evict main's from the 10 GB quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install hledger, poppler, and D-Bus headers
+      - name: Install hledger and D-Bus headers
         # libdbus-1-dev: the keyring's secret-service backend links D-Bus.
         # The GUI's Tauri libraries are only needed by the gui job.
         run: |
           sudo apt-get update && sudo apt-get install -y \
-            hledger poppler-utils libdbus-1-dev pkg-config
+            hledger libdbus-1-dev pkg-config
       - name: Format
         run: cargo fmt --check
       - name: Clippy
