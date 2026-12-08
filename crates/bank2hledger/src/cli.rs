@@ -31,7 +31,9 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
         /// Pause on each possible duplicate and choose interactively
-        /// (arrow keys) whether to import it or skip it as a duplicate.
+        /// (arrow keys) whether to import it or skip it as a duplicate;
+        /// then, for each transaction left in expenses:other, pick its
+        /// account and save a rule so future imports file it automatically.
         #[cfg(feature = "interactive")]
         #[arg(short, long)]
         interactive: bool,

@@ -121,6 +121,11 @@ fn full_cli_loop_dry_run_import_status() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("dry run"), "{:}", stdout(&o));
     assert!(stdout(&o).contains("expenses:"));
+    assert!(
+        stdout(&o).contains("would land in expenses:other (re-run with --interactive"),
+        "{}",
+        stdout(&o)
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("2026.journal")).unwrap(),
         ""

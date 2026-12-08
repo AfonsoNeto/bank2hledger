@@ -18,3 +18,4 @@ Save into `in/` named after the account: `revolut-personal-2026-09.csv` or
 - `Charge` rows (e.g. the Ultra plan fee) post the fee folded into the amount; `Card Refund` rows post positive.
 - Internal currency-exchange rows are renamed to `Revolut currency exchange` so you can route them to a transfer/cost account in your rules file.
 - Fees are folded into the transaction amount so postings match the real balance change.
+- Amounts carry ISO currency codes (`GBP`); to post them as `£` like the rest of your journal, see [Currency symbols](../../README.md#currency-symbols).

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bank2hledger::config::{AccountConfig, Config};
 use bank2hledger::engine;
+use bank2hledger::rules::{exact_description_pattern, NewRule};
 use chrono::NaiveDate;
 
 fn fixture(name: &str) -> PathBuf {
@@ -82,6 +83,11 @@ fn monzo_row(id: &str, date: &str, name: &str, amount: &str) -> String {
     format!(
         "{id},{date},10:00:00,CARD_PAYMENT,{name},,Shopping,{amount},GBP,{amount},GBP,,,,{name},,,{amount},\n",
     )
+}
+
+/// A categorizer that leaves every uncategorized row in the catch-all.
+fn leave(_: &engine::CategorizeRequest) -> anyhow::Result<Option<NewRule>> {
+    Ok(None)
 }
 
 const MONZO_HEADER: &str = "Transaction ID,Date,Time,Type,Name,Emoji,Category,Amount,Currency,Local amount,Local currency,Notes and #tags,Address,Receipt,Description,Category split,Money Out,Money In\n";
@@ -215,6 +221,41 @@ fn overlapping_files_only_add_new_rows() {
     let text = journal_text(&rig);
     assert!(text.contains("bank2hledger-id:tx_b"));
     assert_eq!(text.lines().filter(|l| l.starts_with("20")).count(), 2);
+}
+
+/// A batch dated before an earlier import's newest row (an older export
+/// dropped in after a newer one) still imports in full. hledger's own
+/// `.latest` dedup would skip every row and still exit successfully.
+#[test]
+fn older_rows_after_a_newer_import_still_import() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct-may.csv"),
+        format!(
+            "{MONZO_HEADER}{}",
+            monzo_row("tx_may", "10/05/2026", "Shop May", "-3.00")
+        ),
+    )
+    .unwrap();
+    engine::run(&rig.config, &[], false, None).unwrap();
+
+    std::fs::write(
+        rig.in_dir.join("test-acct-april.csv"),
+        format!(
+            "{MONZO_HEADER}{}{}",
+            monzo_row("tx_a", "01/04/2026", "Shop A", "-1.00"),
+            monzo_row("tx_b", "02/04/2026", "Shop B", "-2.00"),
+        ),
+    )
+    .unwrap();
+    let outcomes = engine::run(&rig.config, &[], false, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 2);
+    let text = journal_text(&rig);
+    assert!(text.contains("bank2hledger-id:tx_a") && text.contains("bank2hledger-id:tx_b"));
+    assert_eq!(text.lines().filter(|l| l.starts_with("20")).count(), 3);
 }
 
 #[test]
@@ -357,29 +398,34 @@ fn staging_csv_and_rules_files_are_generated() {
     );
 }
 
-/// Deleting the seen-file re-offers everything (documented recovery path);
-/// hledger's own dedup must then catch the already-journaled duplicates.
+/// Deleting the seen-file re-offers everything. hledger's own `.latest`
+/// dedup is disabled (it silently drops genuinely new rows), so overlap
+/// detection is what catches the re-offered rows: each one is flagged
+/// against the journal entry it duplicates.
 #[test]
-fn deleting_seen_state_re_offers_and_hledger_catches_duplicates() {
+fn deleting_seen_state_re_offers_and_overlap_flags_duplicates() {
     if !skip_or_panic() {
         return;
     }
     let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
-    std::fs::copy(
-        fixture("monzo-sample.csv"),
+    std::fs::write(
         rig.in_dir.join("test-acct.csv"),
+        format!(
+            "{MONZO_HEADER}{}{}",
+            monzo_row("tx_a", "01/05/2026", "Shop A", "-1.00"),
+            monzo_row("tx_b", "03/05/2026", "Shop B", "-2.00"),
+        ),
     )
     .unwrap();
     engine::run(&rig.config, &[], false, None).unwrap();
-    let before = journal_text(&rig);
 
     std::fs::remove_file(rig.staging.join("test-acct.seen")).unwrap();
-    engine::run(&rig.config, &[], false, None).unwrap();
-    let after = journal_text(&rig);
+    let outcomes = engine::run(&rig.config, &[], true, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 2);
     assert_eq!(
-        before.lines().filter(|l| l.starts_with("20")).count(),
-        after.lines().filter(|l| l.starts_with("20")).count(),
-        "hledger dedup must absorb re-offered transactions"
+        outcomes[0].warnings.len(),
+        2,
+        "every re-offered row must be flagged as a possible duplicate"
     );
 }
 
@@ -648,7 +694,8 @@ fn interactive_decisions_skip_and_record() {
             Ok(calls > 1)
         };
         let outcomes =
-            engine::run_interactive(&rig.config, &[], false, None, &mut decider).unwrap();
+            engine::run_interactive(&rig.config, &[], false, None, &mut decider, &mut leave)
+                .unwrap();
         assert_eq!(outcomes[0].skipped_as_duplicates, 1);
     }
 
@@ -717,7 +764,8 @@ fn interactive_decision_to_keep_imports_the_row() {
             Ok(true) // "None — import as it is"
         };
         let outcomes =
-            engine::run_interactive(&rig.config, &[], false, None, &mut decider).unwrap();
+            engine::run_interactive(&rig.config, &[], false, None, &mut decider, &mut leave)
+                .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(outcomes[0].skipped_as_duplicates, 0);
     }
@@ -765,7 +813,8 @@ fn interactive_dry_run_decides_without_writing() {
     let mut decider = |_: &bank2hledger::overlap::RowMatches| -> anyhow::Result<bool> {
         Ok(false) // skip as duplicate
     };
-    let outcomes = engine::run_interactive(&rig.config, &[], true, None, &mut decider).unwrap();
+    let outcomes =
+        engine::run_interactive(&rig.config, &[], true, None, &mut decider, &mut leave).unwrap();
     assert_eq!(outcomes[0].skipped_as_duplicates, 1);
     assert_eq!(
         std::fs::read_to_string(&rig.config.journal)
@@ -779,6 +828,246 @@ fn interactive_dry_run_decides_without_writing() {
         !rig.staging.join("test-acct.seen").exists(),
         "dry run records nothing"
     );
+}
+
+/// Interactive categorization: rows the rules send to the catch-all are
+/// offered one at a time. A confirmed rule is appended to the rules file and
+/// files every row it matches (no second prompt for the same payee); rows
+/// left in the catch-all stay there; rows the rules already categorize are
+/// never offered.
+#[test]
+fn categorizing_appends_a_rule_and_imports_under_the_chosen_account() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
+    // Earlier history (far from the new rows, so nothing is flagged as a
+    // duplicate) supplies the accounts offered for picking.
+    std::fs::write(
+        &rig.config.journal,
+        "2025-01-01 Old\n    assets:bank:test  GBP-1\n    expenses:food\n\n\
+         2025-01-02 Older\n    assets:bank:test  GBP-1\n    expenses:other\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.in_dir.join("test-acct.csv"),
+        format!(
+            "{MONZO_HEADER}{}{}{}{}",
+            monzo_row("tx_a", "01/05/2026", "CORNER SHOP 12", "-1.00"),
+            monzo_row("tx_b", "02/05/2026", "CORNER SHOP 12", "-2.00"),
+            monzo_row("tx_c", "03/05/2026", "Local Gym", "-30.00"),
+            monzo_row("tx_d", "04/05/2026", "Tesco", "-5.00"),
+        ),
+    )
+    .unwrap();
+
+    let mut asked: Vec<(String, usize, Vec<String>)> = Vec::new();
+    let outcomes = {
+        let mut categorize = |req: &engine::CategorizeRequest| -> anyhow::Result<Option<NewRule>> {
+            asked.push((
+                req.row.payee.clone(),
+                req.remaining,
+                req.known_accounts.to_vec(),
+            ));
+            if req.row.payee == "CORNER SHOP 12" {
+                let pattern = exact_description_pattern(&req.row.payee);
+                Ok(Some(NewRule::new(&pattern, "expenses:groceries:corner")?))
+            } else {
+                Ok(None)
+            }
+        };
+        engine::run_interactive(
+            &rig.config,
+            &[],
+            false,
+            None,
+            &mut |_| Ok(true),
+            &mut categorize,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(
+        asked,
+        vec![
+            (
+                "CORNER SHOP 12".to_string(),
+                3,
+                vec!["expenses:food".to_string()]
+            ),
+            (
+                "Local Gym".to_string(),
+                1,
+                vec![
+                    "expenses:food".to_string(),
+                    "expenses:groceries:corner".to_string()
+                ]
+            ),
+        ]
+    );
+    assert_eq!(
+        outcomes[0].rules_added,
+        vec![NewRule::new("^CORNER SHOP 12$", "expenses:groceries:corner").unwrap()]
+    );
+    // Only the gym row, left in the catch-all, is still uncategorized.
+    assert_eq!(outcomes[0].uncategorized, 1);
+    let rules = std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap();
+    assert!(
+        rules.ends_with("if %description ^CORNER SHOP 12$\n  account2 expenses:groceries:corner\n"),
+        "{rules}"
+    );
+    assert!(!rig.staging.join("test-acct.working.rules").exists());
+
+    let journal = journal_text(&rig);
+    let posted_to = |id: &str| -> String {
+        let entry = journal
+            .split("\n\n")
+            .find(|e| e.contains(&format!("bank2hledger-id:{id}")))
+            .unwrap_or_else(|| panic!("{id} not imported:\n{journal}"));
+        entry
+            .lines()
+            .filter(|l| l.starts_with(' ') && !l.contains("assets:bank:test"))
+            .map(|l| l.split_whitespace().next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(posted_to("tx_a"), "expenses:groceries:corner");
+    assert_eq!(posted_to("tx_b"), "expenses:groceries:corner");
+    assert_eq!(posted_to("tx_c"), "expenses:other");
+    assert_eq!(posted_to("tx_d"), "expenses:groceries");
+}
+
+/// A dry run previews the effect of confirmed rules but leaves the rules
+/// file, the journal and the seen-state untouched.
+#[test]
+fn categorizing_on_a_dry_run_previews_without_touching_the_rules_file() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct.csv"),
+        format!(
+            "{MONZO_HEADER}{}",
+            monzo_row("tx_a", "01/05/2026", "CORNER SHOP 12", "-1.00")
+        ),
+    )
+    .unwrap();
+    engine::run(&rig.config, &[], true, None).unwrap(); // generates the rules file
+    let rules_before = std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap();
+
+    let outcomes =
+        engine::run_interactive(&rig.config, &[], true, None, &mut |_| Ok(true), &mut |_| {
+            Ok(Some(NewRule::new("corner", "expenses:groceries")?))
+        })
+        .unwrap();
+    assert_eq!(outcomes[0].rules_added.len(), 1);
+    let preview = outcomes[0].preview.as_deref().unwrap();
+    assert!(preview.contains("expenses:groceries"), "{preview}");
+    assert!(!preview.contains("expenses:other"), "{preview}");
+
+    assert_eq!(
+        std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap(),
+        rules_before
+    );
+    assert_eq!(journal_text(&rig), "");
+    assert!(!rig.staging.join("test-acct.seen").exists());
+    assert!(!rig.staging.join("test-acct.working.rules").exists());
+}
+
+/// A pattern hledger rejects, or one that doesn't match the row it was
+/// written for, is refused: the same row is offered again with the reason,
+/// and only the accepted rule reaches the rules file.
+#[test]
+fn categorizing_refuses_broken_or_non_matching_patterns() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct.csv"),
+        format!(
+            "{MONZO_HEADER}{}",
+            monzo_row("tx_a", "01/05/2026", "CORNER SHOP 12", "-1.00")
+        ),
+    )
+    .unwrap();
+
+    let mut errors: Vec<Option<String>> = Vec::new();
+    {
+        let mut categorize = |req: &engine::CategorizeRequest| -> anyhow::Result<Option<NewRule>> {
+            errors.push(req.error.clone());
+            let pattern = ["(((", "no such shop", "corner"][errors.len() - 1];
+            Ok(Some(NewRule::new(pattern, "expenses:groceries")?))
+        };
+        engine::run_interactive(
+            &rig.config,
+            &[],
+            false,
+            None,
+            &mut |_| Ok(true),
+            &mut categorize,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(errors.len(), 3);
+    assert!(errors[0].is_none());
+    assert!(
+        errors[1].as_deref().unwrap().contains("hledger rejected"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[2].as_deref().unwrap().contains("doesn't match"),
+        "{errors:?}"
+    );
+    let rules = std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap();
+    assert_eq!(rules.matches("import -i").count(), 1, "{rules}");
+    assert!(rules.ends_with("if %description corner\n  account2 expenses:groceries\n"));
+    assert!(journal_text(&rig).contains("expenses:groceries"));
+}
+
+/// Aborting while categorizing (Ctrl-C) leaves everything as it was.
+#[test]
+fn aborting_while_categorizing_writes_nothing() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct.csv"),
+        format!(
+            "{MONZO_HEADER}{}{}",
+            monzo_row("tx_a", "01/05/2026", "CORNER SHOP 12", "-1.00"),
+            monzo_row("tx_b", "02/05/2026", "Local Gym", "-30.00"),
+        ),
+    )
+    .unwrap();
+    engine::run(&rig.config, &[], true, None).unwrap(); // generates the rules file
+    let rules_before = std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap();
+
+    let mut calls = 0;
+    let result = engine::run_interactive(
+        &rig.config,
+        &[],
+        false,
+        None,
+        &mut |_| Ok(true),
+        &mut |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(Some(NewRule::new("corner", "expenses:groceries")?))
+            } else {
+                anyhow::bail!("interrupted")
+            }
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(rig.rules_dir.join("test-acct.rules")).unwrap(),
+        rules_before
+    );
+    assert_eq!(journal_text(&rig), "");
+    assert!(!rig.staging.join("test-acct.seen").exists());
 }
 
 /// GUI flow: duplicate decisions are collected up front from the preview

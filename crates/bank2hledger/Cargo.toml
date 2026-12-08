@@ -29,7 +29,7 @@ keyring = { version = "3", features = ["sync-secret-service", "windows-native", 
 open = { version = "5", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 rpassword = { version = "7", optional = true }
-dialoguer = { version = "0.11", optional = true }
+dialoguer = { version = "0.11", optional = true, features = ["fuzzy-select"] }
 pdf-extract = "0.12.1"
 url = "2.5.8"
 
