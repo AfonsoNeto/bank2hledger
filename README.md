@@ -54,6 +54,17 @@ Type to filter the accounts already in your journal, pick **New account…** to 
 
 Confirmed rules are appended to the end of `rules/<account>.rules`, where they win over the earlier ones, and listed in the summary; nothing else in the file changes. With `--dry-run` the preview shows their effect but the rules file is left alone. Without `-i`, the summary still says how many transactions landed in `expenses:other`.
 
+## Currency symbols
+
+Exports name currencies by ISO code, so imported amounts post as `GBP-10.20`. If your journal uses symbols, map the codes in the account's rules file. Add this anywhere after the `currency %currency` line; later rules win:
+
+```
+if %currency ^GBP$
+  currency £
+```
+
+Amounts then post as `£-10.20`, with the currency's usual decimal places kept. Codes you don't map (`EUR`, `USD`…) stay as they are; add a block per code to map more. Duplicate detection treats `£` and `GBP` as the same currency either way.
+
 ## The Windows GUI
 
 The same review-before-you-approve workflow as the CLI loop above, in the same order, in an app styled after Windows 11 Settings (Fluent UI, Mica, light/dark).
