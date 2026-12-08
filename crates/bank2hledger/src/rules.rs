@@ -4,14 +4,16 @@
 //! it after generation: edit freely, it is never rewritten. The starter file
 //! contains a small neutral seed mapping, and a catch-all that sends
 //! everything unmatched to `expenses:other` — review replaces that, and each
-//! fix added to the rules file makes the next import smarter.
+//! fix added to the rules file makes the next import smarter. The only
+//! later change bank2hledger makes is appending rules the user confirmed
+//! while categorizing in `import -i` ([`append_rules`]).
 //!
 //! Semantics note: in hledger CSV rules, later matching assignments win, so
 //! the catch-all is written *first* and the specific `if` blocks follow.
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 
 use crate::config::AccountConfig;
 
@@ -82,6 +84,82 @@ pub fn ensure_rules_file(rules_dir: &Path, account: &AccountConfig) -> Result<st
         crate::fs_guard::write_refusing_symlinks(&path, generate_starter(account).as_bytes())?;
     }
     Ok(path)
+}
+
+/// A categorization rule the user confirmed during `import -i`: staged rows
+/// whose description matches `pattern` post to `account`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRule {
+    pub pattern: String,
+    pub account: String,
+}
+
+impl NewRule {
+    /// Validate what the user typed. Both parts must be one line; the
+    /// account must not contain two consecutive spaces (hledger ends an
+    /// account name there). Regex validity is left to hledger, the only
+    /// authority on its POSIX ERE dialect.
+    pub fn new(pattern: &str, account: &str) -> Result<Self> {
+        let pattern = pattern.trim();
+        let account = account.trim();
+        if pattern.is_empty() {
+            bail!("the rule pattern is empty");
+        }
+        if account.is_empty() {
+            bail!("the account name is empty");
+        }
+        if pattern.chars().any(char::is_control) || account.chars().any(char::is_control) {
+            bail!("the pattern and account must each be a single line");
+        }
+        if account.contains("  ") {
+            bail!("an account name can't contain two consecutive spaces");
+        }
+        Ok(Self {
+            pattern: pattern.to_string(),
+            account: account.to_string(),
+        })
+    }
+
+    /// The rule as an hledger rules block. Appended after every other rule,
+    /// it wins over them for the rows it matches (later rules win).
+    pub fn to_block(&self) -> String {
+        format!(
+            "\n# Added by `bank2hledger import -i`.\nif %description {}\n  account2 {}\n",
+            self.pattern, self.account
+        )
+    }
+}
+
+/// A pattern matching exactly this description: anchored, with POSIX ERE
+/// metacharacters escaped. hledger matches case-insensitively.
+pub fn exact_description_pattern(description: &str) -> String {
+    let mut out = String::from("^");
+    for c in description.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('$');
+    out
+}
+
+/// Append `rules` to the end of the rules file at `path`, keeping every
+/// line already in it. This is the only change bank2hledger makes to a
+/// rules file after generating it, and only with rules the user confirmed.
+pub fn append_rules(path: &Path, rules: &[NewRule]) -> Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mut contents =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    for rule in rules {
+        contents.push_str(&rule.to_block());
+    }
+    crate::fs_guard::write_refusing_symlinks(path, contents.as_bytes())
 }
 
 #[cfg(test)]
@@ -182,5 +260,60 @@ mod tests {
             rules_path(Path::new("/r"), &acct("monzo-personal", "x")),
             Path::new("/r").join("monzo-personal.rules")
         );
+    }
+
+    #[test]
+    fn exact_description_pattern_anchors_and_escapes_ere_metacharacters() {
+        assert_eq!(
+            exact_description_pattern("TESCO STORES 3121"),
+            "^TESCO STORES 3121$"
+        );
+        assert_eq!(
+            exact_description_pattern("Amazon.co.uk*AB12 (Mktp) $5 [x] {y} a|b ^c? d+ e\\"),
+            "^Amazon\\.co\\.uk\\*AB12 \\(Mktp\\) \\$5 \\[x\\] \\{y\\} a\\|b \\^c\\? d\\+ e\\\\$"
+        );
+        // Characters that are not ERE metacharacters pass through.
+        assert_eq!(
+            exact_description_pattern("M&S - Café #1"),
+            "^M&S - Café #1$"
+        );
+    }
+
+    #[test]
+    fn new_rule_trims_and_validates_input() {
+        let rule = NewRule::new("  tesco ", " expenses:groceries ").unwrap();
+        assert_eq!(rule.pattern, "tesco");
+        assert_eq!(rule.account, "expenses:groceries");
+
+        assert!(NewRule::new("", "expenses:x").is_err());
+        assert!(NewRule::new("tesco", "  ").is_err());
+        assert!(NewRule::new("tes\nco", "expenses:x").is_err());
+        assert!(NewRule::new("tesco", "expenses:x\naccount1 y").is_err());
+        assert!(NewRule::new("tesco", "expenses:a  b").is_err());
+        assert!(NewRule::new("tesco", "expenses:eating out").is_ok());
+    }
+
+    #[test]
+    fn append_rules_keeps_the_file_and_adds_rules_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rules");
+        std::fs::write(&path, "# mine\naccount2 expenses:other").unwrap();
+        let rules = [
+            NewRule::new("^TESCO$", "expenses:groceries").unwrap(),
+            NewRule::new("gym", "expenses:health").unwrap(),
+        ];
+        append_rules(&path, &rules).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# mine\naccount2 expenses:other\n\
+             \n# Added by `bank2hledger import -i`.\nif %description ^TESCO$\n  account2 expenses:groceries\n\
+             \n# Added by `bank2hledger import -i`.\nif %description gym\n  account2 expenses:health\n"
+        );
+
+        // Nothing to add leaves the file untouched.
+        append_rules(&path, &[]).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("expenses:health\n"));
     }
 }
