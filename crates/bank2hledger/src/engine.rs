@@ -340,6 +340,9 @@ fn import_account(
         None
     } else {
         clear_hledger_latest(&staging_csv)?;
+        let journal_len_before = std::fs::metadata(&config.journal)
+            .map(|m| m.len())
+            .unwrap_or(0);
         let mut cmd = hledger_cmd();
         cmd.arg("import")
             .arg("-f")
@@ -359,6 +362,26 @@ fn import_account(
                 account.name,
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+        if !dry_run {
+            // A zero exit status alone doesn't prove the batch landed: hledger
+            // can skip rows, or write to another journal named by its own
+            // config file. Verify before the seen-file records anything.
+            let written = count_appended_transactions(&config.journal, journal_len_before)?;
+            if written != accepted.len() {
+                bail!(
+                    "hledger import for account '{}' exited successfully but wrote {} of {} \
+                     transaction(s) to {}; the seen-file was not updated, so the next run \
+                     offers them again. Check for an hledger config file (hledger.conf) \
+                     adding its own -f journal. hledger said:\n{}{}",
+                    account.name,
+                    written,
+                    accepted.len(),
+                    config.journal.display(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
         Some(out)
     };
@@ -430,6 +453,24 @@ fn clear_hledger_latest(staging_csv: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("removing {}", latest.display())),
     }
+}
+
+/// Count the transactions appended to `journal` past its first
+/// `previous_len` bytes. Entry headers start with their date; postings are
+/// indented and comments start with `;`, so only headers are counted. A
+/// journal that shrank counts as nothing appended.
+fn count_appended_transactions(journal: &Path, previous_len: u64) -> Result<usize> {
+    let bytes = std::fs::read(journal).with_context(|| format!("reading {}", journal.display()))?;
+    let start = usize::try_from(previous_len).unwrap_or(usize::MAX);
+    let Some(appended) = bytes.get(start..) else {
+        return Ok(0);
+    };
+    let text = String::from_utf8_lossy(appended);
+    let headers = text
+        .lines()
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+        .count();
+    Ok(headers)
 }
 
 fn write_staging_csv(path: &Path, txs: &[&Transaction]) -> Result<()> {
@@ -505,5 +546,30 @@ mod tests {
 
         // Absent state is not an error.
         clear_hledger_latest(&csv).unwrap();
+    }
+
+    #[test]
+    fn count_appended_transactions_counts_only_new_entry_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.journal");
+        let existing = "2026-04-01 Old\n    assets:bank  GBP-1\n    expenses:other\n";
+        std::fs::write(&journal, existing).unwrap();
+        let before = existing.len() as u64;
+        assert_eq!(count_appended_transactions(&journal, before).unwrap(), 0);
+
+        let appended = "\n2026-05-01 A  ; bank2hledger-id:a\n    assets:bank  GBP-1\n    \
+                        expenses:other\n\n2026-05-02 B\n    ; note\n    assets:bank  GBP-2\n    \
+                        expenses:other\n";
+        std::fs::write(&journal, format!("{existing}{appended}")).unwrap();
+        assert_eq!(count_appended_transactions(&journal, before).unwrap(), 2);
+        assert_eq!(count_appended_transactions(&journal, 0).unwrap(), 3);
+    }
+
+    #[test]
+    fn count_appended_transactions_treats_a_shrunk_journal_as_nothing_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.journal");
+        std::fs::write(&journal, "2026-05-01 A\n    a  1\n    b\n").unwrap();
+        assert_eq!(count_appended_transactions(&journal, 10_000).unwrap(), 0);
     }
 }
