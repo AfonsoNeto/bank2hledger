@@ -36,6 +36,9 @@ pub struct ImportOutcome {
     /// Staged rows that look like transactions already in the journal —
     /// one entry per flagged row, candidates best-first (see `overlap`).
     pub warnings: Vec<overlap::RowMatches>,
+    /// Categorization rules the user confirmed during an interactive run,
+    /// appended to the account's rules file (on a dry run, only previewed).
+    pub rules_added: Vec<rules::NewRule>,
 }
 
 /// A decision callback for [`run_interactive`]: given a staged row with
@@ -43,6 +46,27 @@ pub struct ImportOutcome {
 /// `Ok(false)` to skip it as a duplicate of an existing entry. Returning
 /// `Err` aborts the whole import before anything is written.
 pub type DecisionFn<'a> = dyn FnMut(&overlap::RowMatches) -> Result<bool> + 'a;
+
+/// A staged row the account's rules send to the catch-all account
+/// ([`rules::CATCH_ALL_ACCOUNT`]), offered to a [`CategorizeFn`].
+pub struct CategorizeRequest<'a> {
+    pub row: &'a overlap::Tx,
+    /// Uncategorized rows still to go in this account, this one included.
+    pub remaining: usize,
+    /// Accounts already used in the journal or chosen earlier in this run,
+    /// sorted, for the user to pick from.
+    pub known_accounts: &'a [String],
+    /// Why the previous answer for this row was refused (hledger rejected
+    /// the pattern, or it doesn't match the row), when it was.
+    pub error: Option<String>,
+}
+
+/// A categorization callback for [`run_interactive`]: return a rule to
+/// file the row (and every row its pattern matches) under another account,
+/// or `Ok(None)` to leave it in the catch-all, which also skips the rest of
+/// that payee's rows this run. Returning `Err` aborts the whole import
+/// before anything is written.
+pub type CategorizeFn<'a> = dyn FnMut(&CategorizeRequest) -> Result<Option<rules::NewRule>> + 'a;
 
 pub fn hledger_cmd() -> Command {
     let bin = std::env::var("HLEDGER").unwrap_or_else(|_| "hledger".into());
@@ -98,19 +122,28 @@ pub fn run(
 /// to import it as-is (`true`) or skip it as a duplicate (`false`). Skipped
 /// rows are recorded as resolved (never re-offered) and excluded from the
 /// batch written to the journal.
+///
+/// Then every row the rules send to the catch-all account is offered to
+/// `categorize`. Confirmed rules are appended to the account's rules file
+/// just before the batch is imported with them; a dry run only previews
+/// their effect and leaves the rules file untouched.
 pub fn run_interactive(
     config: &Config,
     accounts: &[String],
     dry_run: bool,
     since: Option<NaiveDate>,
     decider: &mut DecisionFn,
+    categorize: &mut CategorizeFn,
 ) -> Result<Vec<ImportOutcome>> {
     run_inner(
         config,
         accounts,
         dry_run,
         since,
-        &mut Decider::Callback(decider),
+        &mut Decider::Callback {
+            duplicates: decider,
+            categorize,
+        },
     )
 }
 
@@ -135,13 +168,16 @@ pub fn run_with_decisions(
     )
 }
 
-/// How interactive duplicate decisions reach the import: none (advisory
-/// only — flagged rows are reported, never acted on), a per-row callback
-/// (CLI `--interactive`), or a pre-collected set of staged keys to skip
-/// (GUI: decisions made in the preview).
+/// How interactive decisions reach the import: none (advisory only —
+/// flagged rows are reported, never acted on), per-row callbacks for
+/// duplicates and categorization (CLI `--interactive`), or a pre-collected
+/// set of staged keys to skip (GUI: decisions made in the preview).
 pub enum Decider<'a> {
     None,
-    Callback(&'a mut DecisionFn<'a>),
+    Callback {
+        duplicates: &'a mut DecisionFn<'a>,
+        categorize: &'a mut CategorizeFn<'a>,
+    },
     SkipKeys(&'a HashSet<String>),
 }
 
@@ -273,6 +309,7 @@ fn import_account(
             skipped_as_duplicates: 0,
             preview: None,
             warnings: vec![],
+            rules_added: vec![],
         });
     }
 
@@ -307,6 +344,7 @@ fn import_account(
             skipped_as_duplicates: 0,
             preview: None,
             warnings: vec![],
+            rules_added: vec![],
         });
     }
 
@@ -344,9 +382,9 @@ fn import_account(
     let mut skip_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     match decider {
         Decider::None => {}
-        Decider::Callback(decide) => {
+        Decider::Callback { duplicates, .. } => {
             for row in &flagged_rows {
-                if !decide(row)? {
+                if !duplicates(row)? {
                     skip_keys.insert(row.staged_key.clone());
                 }
             }
@@ -371,6 +409,32 @@ fn import_account(
     // The batch handed to hledger contains only accepted rows.
     write_staging_csv(&staging_csv, &accepted)?;
 
+    // Interactive categorization works on a copy of the rules file, so the
+    // user's file changes only once every question is answered, and never
+    // on a dry run (which imports with the copy to preview the result).
+    let working_rules = config
+        .staging_dir
+        .join(format!("{}.working.rules", account.name));
+    let rules_added = match decider {
+        Decider::Callback { categorize, .. } if !accepted.is_empty() => categorize_rows(
+            &config.journal,
+            account,
+            &staging_csv,
+            &rules_file,
+            &working_rules,
+            &mut **categorize,
+        )?,
+        _ => vec![],
+    };
+    let import_rules = if rules_added.is_empty() {
+        rules_file.clone()
+    } else if dry_run {
+        working_rules.clone()
+    } else {
+        rules::append_rules(&rules_file, &rules_added)?;
+        rules_file.clone()
+    };
+
     let output = if accepted.is_empty() {
         // Everything was resolved as a duplicate; nothing to hand to hledger.
         None
@@ -384,7 +448,7 @@ fn import_account(
             .arg("-f")
             .arg(&config.journal)
             .arg("--rules")
-            .arg(&rules_file);
+            .arg(&import_rules);
         if dry_run {
             cmd.arg("--dry-run");
         }
@@ -429,6 +493,7 @@ fn import_account(
         // user resolved as duplicates interactively (their decision stands).
         save_seen(&config.staging_dir, &account.name, &seen)?;
     }
+    remove_if_present(&working_rules)?;
 
     let _ = &files;
     Ok(ImportOutcome {
@@ -438,7 +503,113 @@ fn import_account(
         skipped_as_duplicates,
         preview,
         warnings: flagged_rows,
+        rules_added,
     })
+}
+
+/// Offer each staged row the rules send to the catch-all account to
+/// `categorize`, one at a time in staging order, and return the rules it
+/// confirmed. Each rule is tried on `working_rules` (a copy of
+/// `rules_file` plus the rules confirmed so far) by rendering the batch
+/// through hledger again: a pattern hledger rejects, or one that doesn't
+/// match the row it was written for, is refused and the row offered again
+/// with the reason. Rows a confirmed rule categorizes are not asked about.
+fn categorize_rows(
+    journal: &Path,
+    account: &crate::config::AccountConfig,
+    staging_csv: &Path,
+    rules_file: &Path,
+    working_rules: &Path,
+    categorize: &mut CategorizeFn,
+) -> Result<Vec<rules::NewRule>> {
+    let original =
+        std::fs::read(rules_file).with_context(|| format!("reading {}", rules_file.display()))?;
+    let write_working = |added: &[rules::NewRule]| -> Result<()> {
+        crate::fs_guard::write_refusing_symlinks(working_rules, &original)?;
+        rules::append_rules(working_rules, added)
+    };
+    let bank = account.hledger_account.as_str();
+    let in_catch_all = |tx: &overlap::Tx| {
+        tx.counter_accounts
+            .iter()
+            .any(|a| a == rules::CATCH_ALL_ACCOUNT)
+    };
+
+    let mut added: Vec<rules::NewRule> = Vec::new();
+    write_working(&added)?;
+    let mut staged = overlap::render_staged(staging_csv, working_rules, bank)?;
+    let mut known_accounts = journal_accounts(journal, &[bank, rules::CATCH_ALL_ACCOUNT]);
+    let mut left_in_catch_all: HashSet<String> = HashSet::new();
+    loop {
+        let pending: Vec<usize> = (0..staged.len())
+            .filter(|&i| in_catch_all(&staged[i]) && !left_in_catch_all.contains(&staged[i].payee))
+            .collect();
+        let Some(&index) = pending.first() else {
+            break;
+        };
+        let row = staged[index].clone();
+        let mut error = None;
+        loop {
+            let request = CategorizeRequest {
+                row: &row,
+                remaining: pending.len(),
+                known_accounts: &known_accounts,
+                error: error.take(),
+            };
+            let rule = match categorize(&request)? {
+                Some(rule) if rule.account != rules::CATCH_ALL_ACCOUNT => rule,
+                _ => {
+                    left_in_catch_all.insert(row.payee.clone());
+                    break;
+                }
+            };
+            added.push(rule.clone());
+            write_working(&added)?;
+            match overlap::render_staged(staging_csv, working_rules, bank) {
+                Err(e) => error = Some(format!("hledger rejected the rule: {e:#}")),
+                Ok(rendered)
+                    if rendered.len() != staged.len() || in_catch_all(&rendered[index]) =>
+                {
+                    error = Some(format!("the pattern doesn't match \"{}\"", row.payee));
+                }
+                Ok(rendered) => {
+                    if !known_accounts.contains(&rule.account) {
+                        known_accounts.push(rule.account);
+                        known_accounts.sort();
+                    }
+                    staged = rendered;
+                    break;
+                }
+            }
+            added.pop();
+            write_working(&added)?;
+        }
+    }
+    Ok(added)
+}
+
+/// Accounts used in the journal, sorted, minus `exclude`. Best effort: a
+/// journal hledger can't list yields none (the user can still type one).
+fn journal_accounts(journal: &Path, exclude: &[&str]) -> Vec<String> {
+    let Ok(out) = hledger_cmd()
+        .arg("accounts")
+        .arg("-f")
+        .arg(journal)
+        .output()
+    else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    let mut accounts: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !exclude.contains(a))
+        .map(String::from)
+        .collect();
+    accounts.sort();
+    accounts
 }
 
 fn collect_files(in_dir: &Path, account_name: &str) -> Result<Vec<PathBuf>> {
@@ -483,10 +654,14 @@ fn clear_hledger_latest(staging_csv: &Path) -> Result<()> {
         .file_name()
         .context("staging CSV path has no file name")?;
     let latest = staging_csv.with_file_name(format!(".latest.{}", name.to_string_lossy()));
-    match std::fs::remove_file(&latest) {
+    remove_if_present(&latest)
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("removing {}", latest.display())),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
 }
 

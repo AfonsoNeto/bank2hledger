@@ -34,9 +34,14 @@ fn run() -> Result<()> {
                     if !std::io::stdin().is_terminal() {
                         bail!("--interactive needs a real terminal for arrow-key selection");
                     }
-                    engine::run_interactive(&config, &account, dry_run, since, &mut |row| {
-                        choose_duplicate(row)
-                    })?
+                    engine::run_interactive(
+                        &config,
+                        &account,
+                        dry_run,
+                        since,
+                        &mut |row| choose_duplicate(row),
+                        &mut |_| Ok(None),
+                    )?
                 } else {
                     engine::run(&config, &account, dry_run, since)?
                 }
