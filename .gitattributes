@@ -1,0 +1,6 @@
+# Bank exports are binary: a checkout with core.autocrlf (the Windows
+# runners' default) must never rewrite their line endings. A PDF's xref
+# table holds byte offsets, so one LF turned CRLF makes it unparsable.
+*.pdf binary
+*.xls binary
+*.xlsx binary
