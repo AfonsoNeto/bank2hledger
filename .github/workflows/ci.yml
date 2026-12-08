@@ -16,6 +16,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache: PRs restore it but don't each save
+          # a multi-GB copy that would evict main's from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install hledger, poppler, and Tauri Linux dependencies
         # The clippy step covers the GUI crate, whose gio-sys/glib-sys build
         # scripts need the same system libraries the gui job installs.
@@ -46,6 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache: PRs restore it but don't each save
+          # a multi-GB copy that would evict main's from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests (hledger-dependent tests self-skip when absent)
         run: cargo test -p bank2hledger
       - name: Clippy
@@ -58,6 +68,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache: PRs restore it but don't each save
+          # a multi-GB copy that would evict main's from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
