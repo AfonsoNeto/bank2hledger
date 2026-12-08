@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 
 use crate::config::Config;
 use crate::model::Transaction;
@@ -704,13 +705,37 @@ fn write_staging_csv(path: &Path, txs: &[&Transaction]) -> Result<()> {
         writer.write_record(&[
             tx.date.format("%Y-%m-%d").to_string(),
             sanitize_field(&tx.payee),
-            tx.amount.normalize().to_string(),
+            staging_amount(tx.amount, &tx.currency),
             sanitize_field(&tx.currency),
             sanitize_field(tx.external_id.as_deref().unwrap_or_default()),
         ])?;
     }
     writer.flush()?;
     Ok(())
+}
+
+/// The amount as written to the staging CSV: trailing zeros dropped, then
+/// padded to the currency's minor units. hledger copies the CSV's precision
+/// into the journal, so this posts £-10.20 rather than £-10.2, and ¥1000
+/// rather than ¥1000.00. Never truncates: extra precision is kept.
+fn staging_amount(amount: Decimal, currency: &str) -> String {
+    let mut amount = amount.normalize();
+    let minor_units = minor_units(currency);
+    if amount.scale() < minor_units {
+        amount.rescale(minor_units);
+    }
+    amount.to_string()
+}
+
+/// ISO 4217 minor units: 2 for most currencies, with the zero- and
+/// three-decimal exceptions in current use. Unknown codes get 2.
+fn minor_units(currency: &str) -> u32 {
+    match currency.to_ascii_uppercase().as_str() {
+        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX"
+        | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+        _ => 2,
+    }
 }
 
 /// Strip control characters (including newlines) from fields that hledger
@@ -771,6 +796,18 @@ mod tests {
 
         // Absent state is not an error.
         clear_hledger_latest(&csv).unwrap();
+    }
+
+    #[test]
+    fn staging_amount_pads_to_the_currency_minor_units() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        assert_eq!(staging_amount(d("-10.2"), "GBP"), "-10.20");
+        assert_eq!(staging_amount(d("2000"), "GBP"), "2000.00");
+        assert_eq!(staging_amount(d("-10.200"), "EUR"), "-10.20");
+        assert_eq!(staging_amount(d("0.123"), "USD"), "0.123");
+        assert_eq!(staging_amount(d("1000.00"), "JPY"), "1000");
+        assert_eq!(staging_amount(d("1.5"), "kwd"), "1.500");
+        assert_eq!(staging_amount(d("12"), "BTC"), "12.00");
     }
 
     #[test]
