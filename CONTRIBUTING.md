@@ -6,7 +6,7 @@ Thanks for helping make bank2hledger useful for more people (and more banks).
 
 - **No real financial data in the repo.** Fixtures must be synthetic or mechanically anonymized (see [docs/adding-a-profile.md](docs/adding-a-profile.md#fixtures-and-the-anonymization-rule)). `.gitignore` blocks raw export file types as a backstop.
 - **No telemetry, no network calls outside the fetchers.** The offline core must stay offline; `cargo build --no-default-features` must keep working.
-- hledger rules files are the user's property: generated once, never rewritten.
+- hledger rules files are the user's property: generated once, never rewritten. The only later change is `import -i` appending rules the user confirmed.
 
 ## Setup
 

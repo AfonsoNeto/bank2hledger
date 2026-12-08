@@ -38,6 +38,22 @@ Possible duplicate detected:
 
 Arrow keys move between every above-threshold match, **Enter** declares the staged row a duplicate of the selected entry (skipped, and recorded as resolved — never offered again), and picking `None` (or **Esc**) imports the row unchanged. **Ctrl-C** aborts the whole import before anything is written. Use `-i --dry-run` to rehearse; the summary line reports how many rows were skipped as duplicates.
 
+## Categorizing as you import
+
+After the duplicate questions, `import -i` stops at each transaction your rules left in the `expenses:other` catch-all, picks its account, and saves the answer as a rule so the next import files it on its own:
+
+```
+Uncategorized (3 left): 2026-05-01 CORNER SHOP 12 -4.35GBP  →  expenses:other
+? Account (type to filter) › groc
+❯ expenses:groceries
+✔ Account (type to filter) · expenses:groceries
+? Rule: description matches (regex, edit or Enter) › ^CORNER SHOP 12$
+```
+
+Type to filter the accounts already in your journal, pick **New account…** to type one, or **Leave in expenses:other** (or **Esc**) to decide later; leaving a row also skips that payee's other rows for the rest of the run. The rule's pattern is prefilled to match this description exactly; **Enter** accepts it, or edit it (`corner shop`, `tesco`) to cover more payees. Every row the new rule matches is filed with it and not asked about again. A pattern hledger rejects, or one that doesn't match the transaction, is shown with the reason and asked again.
+
+Confirmed rules are appended to the end of `rules/<account>.rules`, where they win over the earlier ones, and listed in the summary; nothing else in the file changes. With `--dry-run` the preview shows their effect but the rules file is left alone. Without `-i`, the summary still says how many transactions landed in `expenses:other`.
+
 ## The Windows GUI
 
 The same review-before-you-approve workflow as the CLI loop above, in the same order, in an app styled after Windows 11 Settings (Fluent UI, Mica, light/dark).
@@ -65,7 +81,7 @@ The same review-before-you-approve workflow as the CLI loop above, in the same o
 ![Balances: current hledger balances of the configured accounts for comparison with the bank apps](docs/screenshots/balances.png)
 
 <a id="gui-rules"></a>
-**[Categorization — Rules](#loop-categorize)** (the per-account hledger CSV rules files, which bank2hledger generates once and never rewrites):
+**[Categorization — Rules](#loop-categorize)** (the per-account hledger CSV rules files, which bank2hledger generates once and never rewrites; `import -i` only appends the rules you confirm):
 
 ![Rules: the per-account hledger CSV rules files, which bank2hledger generates once and never rewrites](docs/screenshots/rules.png)
 
@@ -81,7 +97,7 @@ You can — bank2hledger builds on it. What it adds:
 - **Account binding by file name.** Exports are matched to your configured accounts by filename (`monzo-personal-*.csv`), so multi-account setups never mis-assign transactions. There is no guessing.
 - **Exact duplicate detection.** Bank transaction ids (where exports provide them) are tracked in a seen-file, so two identical coffees on the same day both survive — plain hledger dedup would silently drop one.
 - **Overlap detection against hand-entered history.** The tool's dedup can't know about transactions you logged manually before using it. `import --dry-run` therefore also scores each staged row against existing journal entries — date proximity, amount within a small tolerance (FX/fee drift), fuzzy payee similarity, and counter-account agreement — and flags likely duplicates with a score breakdown. It also catches the **other side of transfers**: an entry already logged as a transfer between your own accounts is flagged even when the staged row's payee and category don't match, because the staged side of a transfer always looks like a fresh expense. Advisory only: nothing is dropped automatically. Run with `--interactive` / `-i` to decide each flag at import time: an arrow-key menu lists every match plus `None — import as it is`; skipped rows are recorded as resolved and never re-offered.
-- **Starter rules per account.** `init` generates a standard hledger CSV-rules file per account with a catch-all to `expenses:other`; you edit plain hledger syntax, the tool never rewrites it. Unmatched payees are visible in every import for review; each fix makes every future import smarter.
+- **Starter rules per account.** `init` generates a standard hledger CSV-rules file per account with a catch-all to `expenses:other`; you edit plain hledger syntax, the tool never rewrites it. Unmatched payees are counted in every import; `import -i` asks for each one's account and appends the answer as a rule, so each fix makes every future import smarter.
 - **A balance checkpoint.** `status` prints the balances of exactly the accounts you import for, so comparing against the bank app is one glance.
 - **API fetchers (optional).** Monzo and Wise fetchers write real exports into your drop zone automatically; the rest of the pipeline doesn't know or care.
 
@@ -138,8 +154,8 @@ $ bank2hledger fetch
 
 1. <a id="loop-data-in"></a>**Get data in**: drop exports into `in/`, or run `fetch`. *GUI: [Home](#gui-home).*
 2. <a id="loop-preview"></a>**Preview**: `bank2hledger import --dry-run` — shows exactly the batch that would be added. *GUI: [Import preview](#gui-preview).*
-3. <a id="loop-categorize"></a>**Categorize**: unmatched payees land in `expenses:other`; add a mapping to the account's rules file (`rules/<account>.rules`) and re-run. Mappings are plain hledger regexes, matched case-insensitively; *later rules win*, so the catch-all sits first and specific blocks after it. *GUI: [Rules](#gui-rules).*
-4. <a id="loop-import"></a>**Import**: `bank2hledger import -i` — appends only new transactions; re-running or re-dropping files can never duplicate. `-i`/`--interactive` pauses at every possible duplicate (see above) and lets you decide with the arrow keys; without it, duplicates are only flagged for review. *GUI: [duplicate resolution](#gui-duplicates).*
+3. <a id="loop-categorize"></a>**Categorize**: unmatched payees land in `expenses:other`; `import -i` asks for their accounts and saves each answer as a rule ([see above](#categorizing-as-you-import)), or add a mapping to the account's rules file (`rules/<account>.rules`) yourself and re-run. Mappings are plain hledger regexes, matched case-insensitively; *later rules win*, so the catch-all sits first and specific blocks after it. *GUI: [Rules](#gui-rules).*
+4. <a id="loop-import"></a>**Import**: `bank2hledger import -i` — appends only new transactions; re-running or re-dropping files can never duplicate. `-i`/`--interactive` pauses at every possible duplicate (see above) and lets you decide with the arrow keys, then at every uncategorized transaction; without it, duplicates and uncategorized transactions are only reported for review. *GUI: [duplicate resolution](#gui-duplicates).*
 5. <a id="loop-verify"></a>**Verify**: `bank2hledger status` — compare against the real balances in your bank apps. *GUI: [Balances](#gui-balances).*
 6. <a id="loop-approve"></a>**Approve**: `git commit`. To reject a batch: `git checkout -- 2026.journal`, fix the rules, re-run.
 
