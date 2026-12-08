@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
@@ -44,7 +45,42 @@ pub struct ImportOutcome {
 pub type DecisionFn<'a> = dyn FnMut(&overlap::RowMatches) -> Result<bool> + 'a;
 
 pub fn hledger_cmd() -> Command {
-    Command::new(std::env::var("HLEDGER").unwrap_or_else(|_| "hledger".into()))
+    let bin = std::env::var("HLEDGER").unwrap_or_else(|_| "hledger".into());
+    let mut cmd = Command::new(&bin);
+    if supports_no_conf(&bin) {
+        cmd.arg("--no-conf");
+    }
+    cmd
+}
+
+/// hledger 1.40+ reads a config file (`hledger.conf` in the working
+/// directory or above, `~/.hledger.conf`, `~/.config/hledger/hledger.conf`)
+/// and inserts its options ahead of ours, so an `-f` there becomes the
+/// journal `import` writes to. bank2hledger's own config names the journal,
+/// so hledger's is ignored. Older versions have no config files and reject
+/// the flag. The answer is cached once hledger has been probed; a missing
+/// hledger is probed again next time.
+fn supports_no_conf(bin: &str) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    if let Some(supported) = SUPPORTED.get() {
+        return *supported;
+    }
+    let Ok(out) = Command::new(bin).arg("--version").output() else {
+        return false;
+    };
+    let version = parse_hledger_version(&String::from_utf8_lossy(&out.stdout));
+    let supported = out.status.success() && version.is_some_and(|v| v >= (1, 40));
+    *SUPPORTED.get_or_init(|| supported)
+}
+
+/// `(major, minor)` from `hledger --version` output such as
+/// `hledger 1.52.4, linux-x86_64` or `hledger 1.99-g913fd3599-linux-arm64`.
+fn parse_hledger_version(version_output: &str) -> Option<(u32, u32)> {
+    let version = version_output.split_whitespace().nth(1)?;
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
 }
 
 /// Import (or preview) new transactions for all configured accounts, or the
@@ -372,8 +408,7 @@ fn import_account(
                 bail!(
                     "hledger import for account '{}' exited successfully but wrote {} of {} \
                      transaction(s) to {}; the seen-file was not updated, so the next run \
-                     offers them again. Check for an hledger config file (hledger.conf) \
-                     adding its own -f journal. hledger said:\n{}{}",
+                     offers them again. hledger said:\n{}{}",
                     account.name,
                     written,
                     accepted.len(),
@@ -546,6 +581,25 @@ mod tests {
 
         // Absent state is not an error.
         clear_hledger_latest(&csv).unwrap();
+    }
+
+    #[test]
+    fn parse_hledger_version_reads_major_and_minor() {
+        assert_eq!(
+            parse_hledger_version("hledger 1.52.4, linux-x86_64\n"),
+            Some((1, 52))
+        );
+        assert_eq!(
+            parse_hledger_version("hledger 2.0, mac-aarch64"),
+            Some((2, 0))
+        );
+        assert_eq!(
+            parse_hledger_version("hledger 1.99-g913fd3599-linux-arm64"),
+            Some((1, 99))
+        );
+        assert_eq!(parse_hledger_version("hledger 1.32.3"), Some((1, 32)));
+        assert_eq!(parse_hledger_version("hledger"), None);
+        assert_eq!(parse_hledger_version(""), None);
     }
 
     #[test]
