@@ -1,10 +1,11 @@
 //! The import engine: raw files in `in_dir` → normalized staging CSV →
 //! `hledger import` into the user's journal.
 //!
-//! Duplicate protection is two-layered:
-//! 1. Our own seen-ids state file (exact, handles two identical coffees on
-//!    the same day, which plain hledger dedup would collapse).
-//! 2. `hledger import`'s built-in dedup as a safety net underneath.
+//! Duplicate protection is our own seen-ids state file: exact, and handles
+//! two identical coffees on the same day, which plain hledger dedup would
+//! collapse. `hledger import`'s date-based `.latest` dedup is deliberately
+//! disabled (see `clear_hledger_latest`); rows that look like entries
+//! already in the journal are flagged by [`overlap`] instead.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -338,6 +339,7 @@ fn import_account(
         // Everything was resolved as a duplicate; nothing to hand to hledger.
         None
     } else {
+        clear_hledger_latest(&staging_csv)?;
         let mut cmd = hledger_cmd();
         cmd.arg("import")
             .arg("-f")
@@ -410,6 +412,26 @@ fn collect_files(in_dir: &Path, account_name: &str) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// `hledger import` keeps its own dedup state next to the CSV it reads, in
+/// `.latest.<file name>`: rows dated before the newest date it has imported
+/// from that file are skipped, and the import still exits successfully. The
+/// staging CSV has a fixed name per account, so that state outlives every
+/// batch and silently drops genuinely new rows — an older export dropped in
+/// after a newer one, a transaction that settles after later ones — which
+/// would then be recorded as seen and never offered again. The seen-file is
+/// the authoritative dedup, so hledger's is cleared before every run.
+fn clear_hledger_latest(staging_csv: &Path) -> Result<()> {
+    let name = staging_csv
+        .file_name()
+        .context("staging CSV path has no file name")?;
+    let latest = staging_csv.with_file_name(format!(".latest.{}", name.to_string_lossy()));
+    match std::fs::remove_file(&latest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", latest.display())),
+    }
+}
+
 fn write_staging_csv(path: &Path, txs: &[&Transaction]) -> Result<()> {
     let mut writer = csv::WriterBuilder::new().from_path(path)?;
     for tx in txs {
@@ -462,4 +484,26 @@ fn save_seen(staging_dir: &Path, account: &str, seen: &HashSet<String>) -> Resul
     out.push('\n');
     crate::fs_guard::write_refusing_symlinks(&seen_path(staging_dir, account), out.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_hledger_latest_removes_only_the_staging_files_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("acct.csv");
+        let latest = dir.path().join(".latest.acct.csv");
+        let other = dir.path().join(".latest.other.csv");
+        std::fs::write(&latest, "2026-05-10\n").unwrap();
+        std::fs::write(&other, "2026-05-10\n").unwrap();
+
+        clear_hledger_latest(&csv).unwrap();
+        assert!(!latest.exists());
+        assert!(other.exists(), "other accounts' state is left alone");
+
+        // Absent state is not an error.
+        clear_hledger_latest(&csv).unwrap();
+    }
 }

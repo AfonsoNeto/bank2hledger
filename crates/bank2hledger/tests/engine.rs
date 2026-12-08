@@ -217,6 +217,41 @@ fn overlapping_files_only_add_new_rows() {
     assert_eq!(text.lines().filter(|l| l.starts_with("20")).count(), 2);
 }
 
+/// A batch dated before an earlier import's newest row (an older export
+/// dropped in after a newer one) still imports in full. hledger's own
+/// `.latest` dedup would skip every row and still exit successfully.
+#[test]
+fn older_rows_after_a_newer_import_still_import() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct-may.csv"),
+        format!(
+            "{MONZO_HEADER}{}",
+            monzo_row("tx_may", "10/05/2026", "Shop May", "-3.00")
+        ),
+    )
+    .unwrap();
+    engine::run(&rig.config, &[], false, None).unwrap();
+
+    std::fs::write(
+        rig.in_dir.join("test-acct-april.csv"),
+        format!(
+            "{MONZO_HEADER}{}{}",
+            monzo_row("tx_a", "01/04/2026", "Shop A", "-1.00"),
+            monzo_row("tx_b", "02/04/2026", "Shop B", "-2.00"),
+        ),
+    )
+    .unwrap();
+    let outcomes = engine::run(&rig.config, &[], false, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 2);
+    let text = journal_text(&rig);
+    assert!(text.contains("bank2hledger-id:tx_a") && text.contains("bank2hledger-id:tx_b"));
+    assert_eq!(text.lines().filter(|l| l.starts_with("20")).count(), 3);
+}
+
 #[test]
 fn since_filter_excludes_older_transactions() {
     if !skip_or_panic() {
@@ -357,29 +392,34 @@ fn staging_csv_and_rules_files_are_generated() {
     );
 }
 
-/// Deleting the seen-file re-offers everything (documented recovery path);
-/// hledger's own dedup must then catch the already-journaled duplicates.
+/// Deleting the seen-file re-offers everything. hledger's own `.latest`
+/// dedup is disabled (it silently drops genuinely new rows), so overlap
+/// detection is what catches the re-offered rows: each one is flagged
+/// against the journal entry it duplicates.
 #[test]
-fn deleting_seen_state_re_offers_and_hledger_catches_duplicates() {
+fn deleting_seen_state_re_offers_and_overlap_flags_duplicates() {
     if !skip_or_panic() {
         return;
     }
     let rig = rig(vec![acct("test-acct", "monzo_csv", "assets:bank:test")]);
-    std::fs::copy(
-        fixture("monzo-sample.csv"),
+    std::fs::write(
         rig.in_dir.join("test-acct.csv"),
+        format!(
+            "{MONZO_HEADER}{}{}",
+            monzo_row("tx_a", "01/05/2026", "Shop A", "-1.00"),
+            monzo_row("tx_b", "03/05/2026", "Shop B", "-2.00"),
+        ),
     )
     .unwrap();
     engine::run(&rig.config, &[], false, None).unwrap();
-    let before = journal_text(&rig);
 
     std::fs::remove_file(rig.staging.join("test-acct.seen")).unwrap();
-    engine::run(&rig.config, &[], false, None).unwrap();
-    let after = journal_text(&rig);
+    let outcomes = engine::run(&rig.config, &[], true, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 2);
     assert_eq!(
-        before.lines().filter(|l| l.starts_with("20")).count(),
-        after.lines().filter(|l| l.starts_with("20")).count(),
-        "hledger dedup must absorb re-offered transactions"
+        outcomes[0].warnings.len(),
+        2,
+        "every re-offered row must be flagged as a possible duplicate"
     );
 }
 
