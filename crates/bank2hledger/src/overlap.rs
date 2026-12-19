@@ -197,31 +197,60 @@ fn print_json(args: &[&str]) -> Result<Vec<JsonTx>> {
     serde_json::from_slice(&output.stdout).context("parsing hledger print JSON output")
 }
 
-/// View a printed transaction from the perspective of `bank_account`: the
-/// posting on that account supplies (amount, currency); every other posting
-/// is a counter-account. Returns `None` when the entry doesn't touch the
-/// account (not comparable) or carries no amount in a comparable commodity.
-fn perspective(tx: JsonTx, bank_account: &str) -> Option<Tx> {
-    let mut bank_amount = None;
-    let mut counters = Vec::new();
-    for p in tx.postings {
-        if p.account == bank_account {
-            bank_amount = Some(p.amount);
-        } else {
-            counters.push(p.account);
-        }
-    }
-    let amounts = bank_amount?;
-    // Multi-commodity postings are possible; the bank-side posting of
-    // interest is whichever matches the dominant (first) commodity.
-    let amount = amounts.first()?;
-    Some(Tx {
-        date: tx.date,
-        payee: tx.description,
-        amount: Decimal::new(amount.quantity.mantissa, amount.quantity.places),
-        currency: amount.commodity.clone(),
-        counter_accounts: counters,
-    })
+/// View a printed transaction from the perspective of `bank_account`: one
+/// [`Tx`] per posting on that account, each supplying (amount, currency).
+/// Empty when the entry doesn't touch the account (not comparable) or
+/// carries no amount in a comparable commodity.
+///
+/// Hand-entered entries often hold several movements on the bank account,
+/// each a separate row in the bank's export — a purchase and its savings
+/// round-up, say. Each bank posting is compared on its own. Its
+/// counter-accounts are the other postings that exactly balance it (the
+/// purchase's expense, the round-up's savings account); when none does, or
+/// the entry has a single bank posting, every other posting is a
+/// counter-account.
+fn perspective(tx: JsonTx, bank_account: &str) -> Vec<Tx> {
+    let (bank, others): (Vec<JsonPosting>, Vec<JsonPosting>) = tx
+        .postings
+        .into_iter()
+        .partition(|p| p.account == bank_account);
+    // Multi-commodity postings are possible; the amount of interest is
+    // whichever comes first (the dominant commodity).
+    let first = |p: &JsonPosting| {
+        p.amount.first().map(|a| {
+            (
+                Decimal::new(a.quantity.mantissa, a.quantity.places),
+                a.commodity.clone(),
+            )
+        })
+    };
+    let all_counters: Vec<String> = others.iter().map(|p| p.account.clone()).collect();
+    let single = bank.len() == 1;
+    bank.iter()
+        .filter_map(|p| {
+            let (amount, currency) = first(p)?;
+            let paired: Vec<String> = if single {
+                vec![]
+            } else {
+                others
+                    .iter()
+                    .filter(|o| first(o) == Some((-amount, currency.clone())))
+                    .map(|o| o.account.clone())
+                    .collect()
+            };
+            Some(Tx {
+                date: tx.date,
+                payee: tx.description.clone(),
+                amount,
+                currency,
+                counter_accounts: if paired.is_empty() {
+                    all_counters.clone()
+                } else {
+                    paired
+                },
+            })
+        })
+        .collect()
 }
 
 /// Compare staged rows against the existing journal. Returns one
@@ -248,7 +277,7 @@ pub fn find_overlaps(
     let journal_json = print_json(&["-f", journal.to_str().context("journal path not UTF-8")?])?;
     let existing: Vec<Tx> = journal_json
         .into_iter()
-        .filter_map(|t| perspective(t, bank_account))
+        .flat_map(|t| perspective(t, bank_account))
         .collect();
 
     // Index the journal by day so each staged row only visits the entries
@@ -339,7 +368,7 @@ pub(crate) fn render_staged(
     ])?;
     Ok(staged_json
         .into_iter()
-        .filter_map(|t| perspective(t, bank_account))
+        .flat_map(|t| perspective(t, bank_account))
         .collect())
 }
 
@@ -646,6 +675,149 @@ mod tests {
         // ...while genuinely different currencies still never match.
         b.currency = "€".into();
         assert!(score_pair(&a, "k", &b, &params()).is_none());
+    }
+
+    /// A printed journal entry, as `hledger print -O json` describes it.
+    fn json_tx(date: NaiveDate, description: &str, postings: &[(&str, &str)]) -> JsonTx {
+        JsonTx {
+            date,
+            description: description.into(),
+            postings: postings
+                .iter()
+                .map(|(account, amount)| {
+                    let amount = Decimal::from_str_exact(amount).unwrap();
+                    JsonPosting {
+                        account: account.to_string(),
+                        amount: vec![JsonAmount {
+                            commodity: "£".into(),
+                            quantity: JsonQuantity {
+                                mantissa: amount.mantissa() as i64,
+                                places: amount.scale(),
+                            },
+                        }],
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    const BANK: &str = "assets:banks:revolut:personal";
+
+    #[test]
+    fn perspective_views_each_bank_posting_with_its_balancing_counter() {
+        // A purchase and its savings round-up, hand-entered as one entry.
+        let views = perspective(
+            json_tx(
+                d(2026, 8, 30),
+                "Youtube (sub Ancapsu)",
+                &[
+                    (BANK, "-0.99"),
+                    ("expenses:subscriptions", "0.99"),
+                    (BANK, "-0.01"),
+                    ("assets:savings:revolut", "0.01"),
+                ],
+            ),
+            BANK,
+        );
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].amount, Decimal::from_str_exact("-0.99").unwrap());
+        assert_eq!(views[0].counter_accounts, ["expenses:subscriptions"]);
+        assert_eq!(views[1].amount, Decimal::from_str_exact("-0.01").unwrap());
+        assert_eq!(views[1].counter_accounts, ["assets:savings:revolut"]);
+    }
+
+    #[test]
+    fn perspective_keeps_every_counter_when_nothing_balances_a_posting() {
+        let single = perspective(
+            json_tx(
+                d(2026, 9, 1),
+                "Big Shop",
+                &[
+                    (BANK, "-30.00"),
+                    ("expenses:groceries", "20.00"),
+                    ("expenses:household", "10.00"),
+                ],
+            ),
+            BANK,
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0].counter_accounts,
+            ["expenses:groceries", "expenses:household"]
+        );
+
+        let unbalanced = perspective(
+            json_tx(
+                d(2026, 9, 1),
+                "Two payments",
+                &[
+                    (BANK, "-5.00"),
+                    (BANK, "-7.00"),
+                    ("expenses:shopping", "12.00"),
+                ],
+            ),
+            BANK,
+        );
+        assert_eq!(unbalanced.len(), 2);
+        assert!(unbalanced
+            .iter()
+            .all(|v| v.counter_accounts == ["expenses:shopping"]));
+
+        assert!(perspective(
+            json_tx(
+                d(2026, 9, 1),
+                "Elsewhere",
+                &[
+                    ("assets:banks:monzo:joint", "-1.00"),
+                    ("expenses:x", "1.00")
+                ],
+            ),
+            BANK,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn purchase_with_folded_round_up_matches_the_purchase_row() {
+        // The bank exports the purchase and the round-up as separate rows;
+        // each must find its own posting in the hand-entered entry.
+        let existing = perspective(
+            json_tx(
+                d(2026, 8, 30),
+                "Youtube (sub Ancapsu)",
+                &[
+                    (BANK, "-0.99"),
+                    ("expenses:subscriptions", "0.99"),
+                    (BANK, "-0.01"),
+                    ("assets:savings:revolut", "0.01"),
+                ],
+            ),
+            BANK,
+        );
+        let purchase = tx(
+            d(2026, 8, 30),
+            "YouTube",
+            "-0.99",
+            &["expenses:subscriptions"],
+        );
+        let round_up = tx(
+            d(2026, 8, 30),
+            "To GBP Savings",
+            "-0.01",
+            &["assets:savings:revolut"],
+        );
+        let best = |staged: &Tx| {
+            existing
+                .iter()
+                .filter_map(|e| score_pair(staged, "k", e, &params()))
+                .map(|w| (w.existing.amount, w.score))
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        };
+        let (amount, score) = best(&purchase).expect("purchase not flagged");
+        assert_eq!(amount, Decimal::from_str_exact("-0.99").unwrap());
+        assert!(score > 0.8, "{score}");
+        let (amount, _) = best(&round_up).expect("round-up not flagged");
+        assert_eq!(amount, Decimal::from_str_exact("-0.01").unwrap());
     }
 
     #[test]

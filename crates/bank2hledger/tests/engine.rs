@@ -643,6 +643,46 @@ fn overlap_detection_flags_near_duplicates_not_new_transactions() {
     assert!(!w.staged.payee.contains("LAPTOP"));
 }
 
+/// Hand-entered entries often fold a savings round-up into the purchase as
+/// a second posting on the bank account. The export lists the purchase and
+/// the round-up as separate rows, and both must be flagged against the
+/// single entry.
+#[test]
+fn overlap_detection_sees_every_bank_posting_of_an_entry() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct(
+        "test-acct",
+        "revolut_csv",
+        "assets:banks:revolut:personal",
+    )]);
+    std::fs::write(
+        &rig.config.journal,
+        "2026-08-30 Youtube (sub Ancapsu)\n    \
+         assets:banks:revolut:personal          £-0.99\n    \
+         expenses:subscriptions                  £0.99\n    \
+         assets:banks:revolut:personal          £-0.01\n    \
+         assets:savings:revolut                  £0.01\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.in_dir.join("test-acct.csv"),
+        "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance\n\
+         Card Payment,Current,2026-08-30 18:59:49,2026-09-01 1:28:28,YouTube,-0.99,0,GBP,COMPLETED,2015.94\n\
+         Transfer,Current,2026-08-30 18:59:50,2026-08-30 18:59:50,To GBP Savings,-0.01,0,GBP,COMPLETED,2015.93\n",
+    )
+    .unwrap();
+
+    let outcomes = engine::run(&rig.config, &[], true, None).unwrap();
+    let flagged: Vec<String> = outcomes[0]
+        .warnings
+        .iter()
+        .map(|row| format!("{} {}", row.staged.payee, row.matches[0].existing.amount))
+        .collect();
+    assert_eq!(flagged, ["To GBP Savings -0.01", "YouTube -0.99"]);
+}
+
 /// Interactive mode: the decider is consulted per flagged row; a "skip"
 /// decision excludes the row from the batch (and records it as resolved),
 /// while unflagged rows import untouched.
