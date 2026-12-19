@@ -75,6 +75,7 @@ pub fn parse(account: &AccountConfig, bytes: &[u8]) -> Result<Vec<Transaction>> 
             account: account.hledger_account.clone(),
             external_id: Some(get(c_id).to_string()),
             notes,
+            occurrence: 1,
         });
     }
     Ok(txs)

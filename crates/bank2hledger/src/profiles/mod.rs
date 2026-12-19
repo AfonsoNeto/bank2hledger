@@ -20,7 +20,7 @@ use crate::model::Transaction;
 /// Parse a raw export file for `account` into normalized transactions.
 pub fn parse_file(account: &AccountConfig, path: &std::path::Path) -> Result<Vec<Transaction>> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let txs = match account.profile.as_str() {
+    let mut txs = match account.profile.as_str() {
         "monzo_csv" => monzo_csv::parse(account, &bytes),
         "revolut_xls" => revolut_xls::parse(account, path, &bytes),
         "revolut_csv" => revolut_csv::parse(account, path, &bytes),
@@ -40,7 +40,22 @@ pub fn parse_file(account: &AccountConfig, path: &std::path::Path) -> Result<Vec
     for tx in &txs {
         debug_assert_eq!(tx.account, account.hledger_account);
     }
+    number_repeats(&mut txs);
     Ok(txs)
+}
+
+/// Number the rows of one file that would otherwise share a synthetic
+/// dedup key (same date, payee, amount and currency), in file order, so
+/// genuine repeats — two identical round-ups on the same day — each get a
+/// key of their own. Counting per file keeps the keys stable when two
+/// overlapping exports both contain the same rows.
+fn number_repeats(txs: &mut [Transaction]) {
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for tx in txs {
+        let count = seen.entry(tx.dedup_key()).or_insert(0);
+        *count += 1;
+        tx.occurrence = *count;
+    }
 }
 
 /// Files dropped into `in_dir` bind to an account by filename prefix:

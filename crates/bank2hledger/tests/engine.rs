@@ -187,6 +187,52 @@ fn synthetic_dedup_for_id_less_exports() {
     assert_eq!(journal_text(&rig), before);
 }
 
+/// Without bank ids, two genuine identical rows on the same day (two £1.00
+/// savings round-ups) must both import, while an overlapping export that
+/// repeats them adds nothing.
+#[test]
+fn identical_same_day_rows_without_ids_both_import() {
+    if !skip_or_panic() {
+        return;
+    }
+    const HEADER: &str =
+        "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance\n";
+    const PAIR: &str = "\
+        Transfer,Current,2026-12-06 13:49:05,2026-12-06 13:49:06,To GBP Savings,-1,0,GBP,COMPLETED,50.53\n\
+        Transfer,Current,2026-12-06 13:56:34,2026-12-06 13:56:35,To GBP Savings,-1,0,GBP,COMPLETED,49.53\n";
+    let rig = rig(vec![acct("test-acct", "revolut_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct-1.csv"),
+        format!("{HEADER}{PAIR}"),
+    )
+    .unwrap();
+    // A later export overlapping the first: the same pair plus a new row.
+    std::fs::write(
+        rig.in_dir.join("test-acct-2.csv"),
+        format!(
+            "{HEADER}{PAIR}\
+             Card Payment,Current,2026-12-07 09:00:00,2026-12-07 09:00:01,Asda,-12.39,0,GBP,COMPLETED,37.14\n"
+        ),
+    )
+    .unwrap();
+
+    let outcomes = engine::run(&rig.config, &[], false, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 3);
+    assert_eq!(outcomes[0].already_seen, 2);
+    let text = journal_text(&rig);
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("2026-12-06 To GBP Savings"))
+            .count(),
+        2
+    );
+
+    // Re-running over the same files is a no-op.
+    let outcomes = engine::run(&rig.config, &[], false, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 0);
+    assert_eq!(journal_text(&rig), text);
+}
+
 /// A second file overlapping an earlier import only contributes its new rows.
 #[test]
 fn overlapping_files_only_add_new_rows() {
@@ -641,6 +687,46 @@ fn overlap_detection_flags_near_duplicates_not_new_transactions() {
     // The same-priced new payee is not flagged: different category and no
     // token overlap with anything in the journal.
     assert!(!w.staged.payee.contains("LAPTOP"));
+}
+
+/// Hand-entered entries often fold a savings round-up into the purchase as
+/// a second posting on the bank account. The export lists the purchase and
+/// the round-up as separate rows, and both must be flagged against the
+/// single entry.
+#[test]
+fn overlap_detection_sees_every_bank_posting_of_an_entry() {
+    if !skip_or_panic() {
+        return;
+    }
+    let rig = rig(vec![acct(
+        "test-acct",
+        "revolut_csv",
+        "assets:banks:revolut:personal",
+    )]);
+    std::fs::write(
+        &rig.config.journal,
+        "2026-08-30 Youtube (sub Ancapsu)\n    \
+         assets:banks:revolut:personal          £-0.99\n    \
+         expenses:subscriptions                  £0.99\n    \
+         assets:banks:revolut:personal          £-0.01\n    \
+         assets:savings:revolut                  £0.01\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.in_dir.join("test-acct.csv"),
+        "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance\n\
+         Card Payment,Current,2026-08-30 18:59:49,2026-09-01 1:28:28,YouTube,-0.99,0,GBP,COMPLETED,2015.94\n\
+         Transfer,Current,2026-08-30 18:59:50,2026-08-30 18:59:50,To GBP Savings,-0.01,0,GBP,COMPLETED,2015.93\n",
+    )
+    .unwrap();
+
+    let outcomes = engine::run(&rig.config, &[], true, None).unwrap();
+    let flagged: Vec<String> = outcomes[0]
+        .warnings
+        .iter()
+        .map(|row| format!("{} {}", row.staged.payee, row.matches[0].existing.amount))
+        .collect();
+    assert_eq!(flagged, ["To GBP Savings -0.01", "YouTube -0.99"]);
 }
 
 /// Interactive mode: the decider is consulted per flagged row; a "skip"
