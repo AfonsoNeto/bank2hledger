@@ -187,6 +187,52 @@ fn synthetic_dedup_for_id_less_exports() {
     assert_eq!(journal_text(&rig), before);
 }
 
+/// Without bank ids, two genuine identical rows on the same day (two £1.00
+/// savings round-ups) must both import, while an overlapping export that
+/// repeats them adds nothing.
+#[test]
+fn identical_same_day_rows_without_ids_both_import() {
+    if !skip_or_panic() {
+        return;
+    }
+    const HEADER: &str =
+        "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance\n";
+    const PAIR: &str = "\
+        Transfer,Current,2026-12-06 13:49:05,2026-12-06 13:49:06,To GBP Savings,-1,0,GBP,COMPLETED,50.53\n\
+        Transfer,Current,2026-12-06 13:56:34,2026-12-06 13:56:35,To GBP Savings,-1,0,GBP,COMPLETED,49.53\n";
+    let rig = rig(vec![acct("test-acct", "revolut_csv", "assets:bank:test")]);
+    std::fs::write(
+        rig.in_dir.join("test-acct-1.csv"),
+        format!("{HEADER}{PAIR}"),
+    )
+    .unwrap();
+    // A later export overlapping the first: the same pair plus a new row.
+    std::fs::write(
+        rig.in_dir.join("test-acct-2.csv"),
+        format!(
+            "{HEADER}{PAIR}\
+             Card Payment,Current,2026-12-07 09:00:00,2026-12-07 09:00:01,Asda,-12.39,0,GBP,COMPLETED,37.14\n"
+        ),
+    )
+    .unwrap();
+
+    let outcomes = engine::run(&rig.config, &[], false, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 3);
+    assert_eq!(outcomes[0].already_seen, 2);
+    let text = journal_text(&rig);
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("2026-12-06 To GBP Savings"))
+            .count(),
+        2
+    );
+
+    // Re-running over the same files is a no-op.
+    let outcomes = engine::run(&rig.config, &[], false, None).unwrap();
+    assert_eq!(outcomes[0].new_count, 0);
+    assert_eq!(journal_text(&rig), text);
+}
+
 /// A second file overlapping an earlier import only contributes its new rows.
 #[test]
 fn overlapping_files_only_add_new_rows() {

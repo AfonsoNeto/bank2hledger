@@ -85,6 +85,7 @@ pub fn rows_to_transactions(
             account: account.hledger_account.clone(),
             external_id,
             notes: if typ.is_empty() { None } else { Some(typ) },
+            occurrence: 1,
         });
     }
     Ok(txs)

@@ -118,6 +118,7 @@ pub(crate) fn parse_text(account: &AccountConfig, text: &str) -> Result<Vec<Tran
             account: account.hledger_account.clone(),
             external_id: None,
             notes: None,
+            occurrence: 1,
         });
     }
 
